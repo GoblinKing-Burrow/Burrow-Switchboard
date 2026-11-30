@@ -77,14 +77,14 @@ test('caption entities and replies choose only approved managed bot(s); topic co
   const text = '😀 @SMATCHET_BOT what is this?';
   await viaBoth(image(10, { caption: text, caption_entities: [mention(text, '@SMATCHET_BOT')], message_thread_id: 11 }));
   assert.deepEqual(f.submissions.map(item => item.agentId), ['smatchet']);
-  assert.equal(f.submissions[0].displayMessage, '😀  what is this?');
+  assert.equal(f.submissions[0].displayMessage, text);
   assert.match(f.submissions[0].sessionId, /:-100:11$/); assert.equal(fileCalls(f).length, 1);
   await viaBoth(image(11, { message_thread_id: 12, reply_to_message: { message_id: 9, from: { id: 1, is_bot: true }, caption: 'Earlier caption' } }));
   assert.deepEqual(f.submissions.map(item => item.agentId), ['smatchet', 'hatchet']);
   assert.match(f.submissions[1].message, /Earlier caption/); assert.doesNotMatch(f.submissions[1].message, /what is this/);
   const targeted = '@hatchet_bot';
   await viaBoth(image(12, { caption: targeted, caption_entities: [mention(targeted, targeted)], message_thread_id: 11, reply_to_message: { from: { id: 2, is_bot: true } } }));
-  assert.equal(f.submissions[2].agentId, 'hatchet'); assert.equal(f.submissions[2].displayMessage, '[Image attached]');
+  assert.equal(f.submissions[2].agentId, 'hatchet'); assert.equal(f.submissions[2].displayMessage, targeted);
   const hist = JSON.parse(f.submissions[2].message.split('\n')[1]).roomHistory;
   assert.equal(hist[0].text, text); assert.doesNotMatch(JSON.stringify(hist), /data:image|file_id/);
   await viaBoth(image(13, { caption: 'ordinary room image' }));

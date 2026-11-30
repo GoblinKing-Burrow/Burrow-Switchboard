@@ -18,6 +18,7 @@ The current implementation covers text and inbound images on Telegram and Discor
 
 Each bot connection needs its own approved group-root or DM mapping; topics inherit group access. Two bots may share
 one Telegram group; their mappings, cursors, sessions and deliveries remain isolated.
+Delivered own-bot membership/join events discover a pending root-group admission without a text turn or automatic approval. Polling requests `my_chat_member` as well as messages. An invitation missed before this support still needs a fresh delivered event or the addressed command below.
 
 Telegram privacy mode is enabled by default. For an ordinary group member in that
 mode, a text `@mention` is not sufficient to make Telegram deliver the message to
@@ -66,7 +67,7 @@ BURROW_CORE_ROOT="$(cd ../Burrow-Backend && pwd)" npm run test:core
 - `test/discord-image.test.mjs`: anonymous bounded CDN downloads, MIME checks, admission/mentions, frozen replay, cancellation and ledger limits.
 - `test/output-images.test.mjs`: binary multipart API shape and bytes, image-only/text/multiple images, native Telegram GIF animation, routing, complete preflight failure, restart ambiguity, cancellation and partial-send suppression.
 - `test/telegram-commands.test.mjs`: native controls, exact bot/topic targeting, restart/replay, command menu and no command turns.
-- `test/telegram-group-routing.test.mjs`: group-root/topic inheritance, broadcast and explicit recipient selection.
+- `test/telegram-group-routing.test.mjs`: group-root/topic inheritance, broadcast and explicit recipient selection, bare/multi-bot summons with preserved recipient identity, frozen addressing replay, and three-bot basic-group context with connection-local IDs.
 - `test/discord-server-access.test.mjs`: observed-server authorization, inherited routes, assignment and revocation.
 - `test/discord.test.mjs`: Discord identity, Gateway/REST, admissions and mapping, shared bounded context, duplicate and ambiguous-send handling using controlled dependencies (not live Discord).
 - `test/room-history.test.mjs`: concurrent deduplication, room order, UTF-8 byte limits and Unicode-safe text truncation. Server tests additionally cover two-bot shared context/restart, private/topic/admission isolation, quoted replies, partial sends and exact-input replay.

@@ -22,7 +22,7 @@ Telegram must deliver updates, then Switchboard routes them through approved acc
 
 1. On **Configuration**, configure each Telegram bot and its assigned goblin.
 2. Add each bot to the group; allow sending text. BotFather's `/setjoingroups` controls whether the bot can join groups.
-3. Configure Telegram delivery as below. Send text in the group or a topic to create a pending **root-group** request for each bot that receives it. A targeted `/start@YourBotUsername` may also request access; Switchboard does not implement a special Telegram activation command.
+3. A delivered own-bot join notice or `my_chat_member` member observation creates a pending **root-group** request for that bot. Configure Telegram delivery as below; if no membership update arrives, send text in the group or a topic to request admission. A targeted `/start@YourBotUsername` may also request access; Switchboard does not implement a special Telegram activation command.
 4. Approve the group once for each participating bot under **Pending admissions**. Topics inherit group access; no topic-by-topic approval is needed. Existing explicit topic overrides remain authoritative.
 5. Send fresh ordinary human text: every admitted managed bot that receives the update can answer. Mention a connected bot to address only it, or reply to its message. Mentioning multiple managed bots selects them; explicit mentions override reply targeting. Human/unknown-bot mentions do not select a recipient.
 6. Check **Archive → Mods → Switchboard**. Root and topics retain separate sessions/history despite shared group authorization. Messages from bot accounts are passive context, not wakeups; Telegram `sender_chat` messages represent a speaking chat and are handled separately (see [routing](routing.md)).
@@ -43,7 +43,7 @@ Starting a private conversation with each bot is useful for a direct-message tes
 
 ### Commands, mentions and replies
 
-Recipient selection recognizes Telegram `mention`, `text_mention` and addressed `bot_command` entities for connected bots. A reply targets a known connected bot only when no explicit bot target is present. Caption entities follow the same rules. A matching username mention is stripped from the selected bot's display text; empty remaining text is ignored for text-only messages, while an image without a caption remains a turn. Supported native commands are handled before ordinary message routing; other commands still follow ordinary routing.
+Recipient selection recognizes Telegram `mention`, `text_mention` and addressed `bot_command` entities for connected bots. A reply targets a known connected bot only when no explicit bot target is present. Caption entities follow the same rules. Original text/captions and all @handles are preserved; a bare or multi-bot ping is a valid turn. Model-facing routing metadata identifies the receiving bot and its assigned agent. An image without a caption remains a turn. Supported native commands are handled before ordinary message routing; other commands still follow ordinary routing.
 
 With privacy enabled, Telegram may deliver a group message to only one bot, and reply delivery may take precedence over an addressed command. Configure broad delivery for each participating bot before testing broadcast semantics. See [Telegram delivery rules](https://core.telegram.org/bots/faq#what-messages-will-my-bot-get).
 

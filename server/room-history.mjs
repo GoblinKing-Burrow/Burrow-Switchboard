@@ -33,6 +33,14 @@ export function quotedReply(message) {
   if (typeof text !== 'string' || !text.trim()) return null;
   return { messageId: reply.message_id ?? null, speaker: telegramSpeaker(reply.sender_chat || reply.from), text: boundedText(text), ...(message.quote?.text ? { quotedExcerpt: boundedText(message.quote.text) } : {}) };
 }
+// Timestamps order basic-group events across connections. Equal-second IDs
+// remain ordered only inside their own namespace; connection order is merely
+// deterministic, not an assertion about cross-bot chronology.
+function basicOrder(a, b) {
+  return Date.parse(a.at) - Date.parse(b.at)
+    || String(a.connectionId || '').localeCompare(String(b.connectionId || ''))
+    || a.messageId - b.messageId;
+}
 export function createRoomHistory({ settings, clock = Date.now }) {
   let queue = Promise.resolve();
   const serialize = operation => {
@@ -42,17 +50,34 @@ export function createRoomHistory({ settings, clock = Date.now }) {
   };
   async function rooms() { return await settings.get(KEY, []); }
   return Object.freeze({
-    record: (mapping, message, speaker) => serialize(async () => {
+    // Basic-group IDs are local to a bot connection. Pass connectionId for
+    // observer-aware storage; confirmedSend marks an API send known to succeed.
+    record: (mapping, message, speaker, observation = {}) => serialize(async () => {
       const text = visibleText(message);
       if (!isRoom(mapping) || !Number.isSafeInteger(message.message_id) || !text.trim()) return;
       const key = roomKey(mapping.chatId, mapping.topicId);
       const list = await rooms();
       let room = list.find(item => item.key === key);
       if (!room) { room = { key, messages: [] }; list.push(room); }
-      // Telegram message IDs, unlike update IDs, are shared by all bots in a room.
-      if (room.messages.some(item => item.messageId === message.message_id)) return;
-      room.messages.push({ messageId: message.message_id, at: message.date ? new Date(message.date * 1000).toISOString() : new Date(clock()).toISOString(), speaker, text: boundedText(text), ...(message.reply_to_message?.message_id != null ? { replyToMessageId: message.reply_to_message.message_id } : {}) });
-      room.messages.sort((a, b) => a.messageId - b.messageId);
+      const basicScoped = mapping.chatType === 'group' && observation.connectionId != null;
+      const connectionId = basicScoped ? String(observation.connectionId) : null;
+      // Old confirmed-send rows already carry the authoritative connection in
+      // their bot speaker. Recover that provenance, never guess human ownership.
+      if (basicScoped) room.messages = room.messages.map(item => !item.connectionId && item.speaker?.kind === 'bot' && item.speaker.connectionId
+        ? { ...item, connectionId: item.speaker.connectionId, confirmedSend: true } : item);
+      const existing = basicScoped && room.messages.find(item => item.connectionId === connectionId && item.messageId === message.message_id);
+      if (existing) {
+        // A bot may observe its own send after recording the successful send.
+        if (observation.confirmedSend === true) existing.confirmedSend = true;
+        await settings.set(KEY, list);
+        return;
+      }
+      // Preserve the old globally shared-ID contract for supergroups and
+      // callers using the legacy, unscoped API.
+      if (!basicScoped && room.messages.some(item => item.messageId === message.message_id && !item.connectionId)) return;
+      room.messages.push({ messageId: message.message_id, ...(connectionId ? { connectionId } : {}), ...(basicScoped && observation.confirmedSend === true ? { confirmedSend: true } : {}), at: message.date ? new Date(message.date * 1000).toISOString() : new Date(clock()).toISOString(), speaker, text: boundedText(text), ...(message.reply_to_message?.message_id != null ? { replyToMessageId: message.reply_to_message.message_id } : {}) });
+      if (mapping.chatType !== 'group') room.messages.sort((a, b) => a.messageId - b.messageId);
+      else room.messages.sort(basicOrder);
       room.messages = room.messages.slice(-MAX_MESSAGES);
       // Recency is ingestion order across rooms, Telegram order within a room.
       const ordered = [...list.filter(item => item !== room), room].slice(-MAX_ROOMS);
@@ -62,17 +87,43 @@ export function createRoomHistory({ settings, clock = Date.now }) {
       }
       await settings.set(KEY, ordered);
     }),
-    context: (mapping, messageId) => serialize(async () => {
+    // For basic groups pass the current message object plus connectionId.
+    // Local ID fences apply only within that connection; other connections
+    // are visible only for explicitly confirmed bot sends.
+    context: (mapping, currentMessageOrLegacyId, observation = {}) => serialize(async () => {
       if (!isRoom(mapping)) return [];
       const room = (await rooms()).find(item => item.key === roomKey(mapping.chatId, mapping.topicId));
+      const scoped = mapping.chatType === 'group' && observation.connectionId != null && typeof currentMessageOrLegacyId === 'object';
+      const connectionId = scoped ? String(observation.connectionId) : null;
+      const currentId = typeof currentMessageOrLegacyId === 'object' ? currentMessageOrLegacyId?.message_id : currentMessageOrLegacyId;
+      const current = scoped ? room?.messages.find(item => item.connectionId === connectionId && item.messageId === currentId) : null;
+      const suppliedAt = scoped && currentMessageOrLegacyId?.date ? new Date(currentMessageOrLegacyId.date * 1000).toISOString() : null;
+      const fenceAt = current ? Date.parse(current.at) : suppliedAt ? Date.parse(suppliedAt) : null;
+      // A reset ID fences only this observer. Foreign sends use the persisted
+      // reset timestamp; absent legacy reset time, omit ambiguous peer history.
       const selected = [];
       let size = 2; // JSON array brackets.
-      for (const message of [...(room?.messages || [])].reverse()) {
+      const available = scoped ? (room?.messages || []).filter(message => {
+        if (!message.connectionId) return false; // ownership of legacy rows is unknowable.
+        const own = message.connectionId === connectionId;
+        if (!own && message.confirmedSend !== true) return false;
+        if (own && Number.isSafeInteger(currentId) && message.messageId >= currentId) return false;
+        if (own && Number.isSafeInteger(observation.historyAfter) && message.messageId <= observation.historyAfter) return false;
+        if (!own && Number.isSafeInteger(observation.historyAfter) && (!Number.isFinite(Date.parse(observation.historyAfterAt)) || Date.parse(message.at) <= Date.parse(observation.historyAfterAt))) return false;
+        // Foreign namespaces have no shared ordering within one provider second.
+        // Conservatively omit ties instead of leaking an ahead-of-current send.
+        if (!own && (!Number.isFinite(fenceAt) || Date.parse(message.at) >= fenceAt)) return false;
+        if (fenceAt != null && Date.parse(message.at) > fenceAt) return false;
+        return true;
+      }).sort(basicOrder) : [...(room?.messages || [])].filter(message => {
         // Never include the current message, or a later update from a faster bot.
-        if (Number.isSafeInteger(messageId) && message.messageId >= messageId) continue;
-        const bytes = Buffer.byteLength(JSON.stringify(message));
+        return !(Number.isSafeInteger(currentId) && message.messageId >= currentId);
+      });
+      for (const message of [...available].reverse()) {
+        const { sequence, connectionId: storedConnectionId, confirmedSend, ...visible } = message;
+        const bytes = Buffer.byteLength(JSON.stringify(visible));
         if (size + bytes + (selected.length ? 1 : 0) > MAX_CONTEXT) break;
-        size += bytes + (selected.length ? 1 : 0); selected.unshift(message);
+        size += bytes + (selected.length ? 1 : 0); selected.unshift(visible);
       }
       return selected;
     }),

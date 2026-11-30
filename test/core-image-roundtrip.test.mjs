@@ -248,7 +248,8 @@ if (!process.env.BURROW_TRACE_ISOLATION || !process.env.BURROW_POSTGRES_TEST_URL
     assert.equal(firstInput.agentId, agent.id);
     assert.equal(firstInput.sessionId, 'telegram:-1001:17');
     assert.equal(firstInput.idempotencyKey, 'telegram-update-101');
-    assert.equal(firstInput.displayMessage, 'What is in this image?');
+    assert.equal(firstInput.displayMessage, caption);
+    assert.deepEqual(JSON.parse(firstInput.message.split('\n')[1]).recipient, { agentId: agent.id, botId: String(bot.id), username: bot.username });
     assert.match(firstInput.message, /Please inspect this\./);
     assert.deepEqual(firstInput.attachments, [{ name: 'telegram-image.png', type: 'image/png', size: png.length, encoding: 'data-url', content: imageData }]);
     assert.deepEqual(settings.get('deliveries')[0].submission, firstInput);

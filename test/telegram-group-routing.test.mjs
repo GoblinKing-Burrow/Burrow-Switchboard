@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { createSwitchboardService } from '../server/telegram.mjs';
+import { createTelegramApi, createSwitchboardService } from '../server/telegram.mjs';
 import { activate } from '../server/index.mjs';
 
-const BOTS = [{ id: '1', username: 'hatchet_bot' }, { id: '2', username: 'smatchet_bot' }];
+const BOTS = [{ id: '1', username: 'hatchet_bot' }, { id: '2', username: 'smatchet_bot' }, { id: '3', username: 'archivist_bot' }];
 const routeId = (chatId, topicId = null) => createHash('sha256').update(`telegram:${chatId}:${topicId ?? 'root'}`).digest('hex').slice(0, 24);
 const key = (connectionId, name) => connectionId === 'default' ? name : `connection-${connectionId}-${name}`;
 const request = (body, params = {}) => ({ auth: { enabled: false }, body, params, query: {}, headers: {} });
@@ -13,7 +13,7 @@ const mention = (text, value, type = 'mention') => ({ type, offset: text.indexOf
 
 function fixture() {
   const settings = new Map(), secrets = new Map(), routes = new Map(), submissions = [], calls = [];
-  const agents = [{ id: 'goblin', enabled: true }, { id: 'hatchet', enabled: true }, { id: 'smatchet', enabled: true }, { id: 'off', enabled: false }];
+  const agents = [{ id: 'goblin', enabled: true }, { id: 'hatchet', enabled: true }, { id: 'smatchet', enabled: true }, { id: 'archivist', enabled: true }, { id: 'off', enabled: false }];
   const context = {
     id: 'burrow-switchboard',
     api: Object.fromEntries(['get', 'post', 'put', 'patch', 'delete'].map(method => [method, (path, handler) => routes.set(`${method.toUpperCase()} ${path}`, handler)])),
@@ -32,7 +32,7 @@ function fixture() {
   const fetchImpl = async (url, init) => {
     calls.push(url);
     if (url.endsWith('/getMe')) {
-      const bot = url.includes('/botone/') ? BOTS[0] : BOTS[1];
+      const bot = url.includes('/botone/') ? BOTS[0] : url.includes('/botthree/') ? BOTS[2] : BOTS[1];
       return { ok: true, status: 200, json: async () => ({ ok: true, result: { ...bot, is_bot: true } }) };
     }
     if (url.endsWith('/users/@me')) return { ok: true, status: 200, json: async () => ({ id: '90', bot: true, username: 'discord_bot' }) };
@@ -64,16 +64,21 @@ test('two approved bots broadcast human speech, target known entities/replies, a
   let id = 10;
   const cases = [
     { text: 'ordinary group conversation', recipients: ['hatchet', 'smatchet'] },
-    { text: '@hatchet_bot answer', entities: [mention('@hatchet_bot answer', '@hatchet_bot')], recipients: ['hatchet'], clean: 'answer' },
-    { text: '😀 @SMATCHET_BOT answer', entities: [mention('😀 @SMATCHET_BOT answer', '@SMATCHET_BOT')], recipients: ['smatchet'], clean: '😀  answer' },
+    { text: 'Hatchet', recipients: ['hatchet', 'smatchet'] },
+    { text: '@hatchet_bot', entities: [mention('@hatchet_bot', '@hatchet_bot')], recipients: ['hatchet'] },
+    { text: '@smatchet_bot', entities: [mention('@smatchet_bot', '@smatchet_bot')], recipients: ['smatchet'] },
+    { text: '@hatchet_bot  @smatchet_bot', entities: [mention('@hatchet_bot  @smatchet_bot', '@hatchet_bot'), mention('@hatchet_bot  @smatchet_bot', '@smatchet_bot')], recipients: ['hatchet', 'smatchet'] },
+    { text: 'Hatchet', entities: [{ type: 'text_mention', offset: 0, length: 7, user: { id: 1 } }], recipients: ['hatchet'] },
+    { text: '@hatchet_bot answer', entities: [mention('@hatchet_bot answer', '@hatchet_bot')], recipients: ['hatchet'] },
+    { text: '😀 @SMATCHET_BOT answer', entities: [mention('😀 @SMATCHET_BOT answer', '@SMATCHET_BOT')], recipients: ['smatchet'] },
     { text: 'Hatchet answer', entities: [{ type: 'text_mention', offset: 0, length: 7, user: { id: 1, is_bot: true } }], recipients: ['hatchet'] },
     { text: '/ask@smatchet_bot explain', entities: [mention('/ask@smatchet_bot explain', '/ask@smatchet_bot', 'bot_command')], recipients: ['smatchet'] },
     { text: 'reply to unrelated bot', reply_to_message: { from: { id: 999, is_bot: true } }, recipients: ['hatchet', 'smatchet'] },
     { text: 'reply to Hatchet', reply_to_message: { from: { id: 1, is_bot: true } }, recipients: ['hatchet'] },
     { text: 'reply to Smatchet', reply_to_message: { from: { id: 2, is_bot: true } }, recipients: ['smatchet'] },
-    { text: '@smatchet_bot take over', entities: [mention('@smatchet_bot take over', '@smatchet_bot')], reply_to_message: { from: { id: 1, is_bot: true } }, recipients: ['smatchet'], clean: 'take over' },
+    { text: '@smatchet_bot take over', entities: [mention('@smatchet_bot take over', '@smatchet_bot')], reply_to_message: { from: { id: 1, is_bot: true } }, recipients: ['smatchet'] },
     { text: 'Hatchet take over', entities: [{ type: 'text_mention', offset: 0, length: 7, user: { id: 1 } }], reply_to_message: { from: { id: 2, is_bot: true } }, recipients: ['hatchet'] },
-    { text: '@hatchet_bot and @smatchet_bot discuss', entities: [mention('@hatchet_bot and @smatchet_bot discuss', '@hatchet_bot'), mention('@hatchet_bot and @smatchet_bot discuss', '@smatchet_bot')], recipients: ['hatchet', 'smatchet'], clean: ['and @smatchet_bot discuss', '@hatchet_bot and  discuss'] },
+    { text: '@hatchet_bot and @smatchet_bot discuss', entities: [mention('@hatchet_bot and @smatchet_bot discuss', '@hatchet_bot'), mention('@hatchet_bot and @smatchet_bot discuss', '@smatchet_bot')], recipients: ['hatchet', 'smatchet'] },
     { text: '@human your opinion?', entities: [mention('@human your opinion?', '@human')], recipients: ['hatchet', 'smatchet'] },
     { text: '@unknown_bot your opinion?', entities: [mention('@unknown_bot your opinion?', '@unknown_bot')], recipients: ['hatchet', 'smatchet'] },
     { text: 'Human your opinion?', entities: [{ type: 'text_mention', offset: 0, length: 5, user: { id: 50, is_bot: false } }], recipients: ['hatchet', 'smatchet'] },
@@ -83,7 +88,7 @@ test('two approved bots broadcast human speech, target known entities/replies, a
     { text: '@hatchet_bot bot says hello', from: { id: 2, is_bot: true }, entities: [mention('@hatchet_bot bot says hello', '@hatchet_bot')], recipients: [] },
     { text: 'unknown bot speech', from: { id: 88, is_bot: true }, recipients: [] },
   ];
-  for (const { text, recipients, clean, ...extra } of cases) {
+  for (const { text, recipients, ...extra } of cases) {
     const update = message(id++, text, extra);
     const before = f.submissions.length;
     await viaBoth(f, ids, update);
@@ -91,7 +96,10 @@ test('two approved bots broadcast human speech, target known entities/replies, a
     assert.deepEqual(added.map(input => input.agentId), recipients, text);
     assert.equal(new Set(added.map(input => input.idempotencyKey)).size, recipients.length, text);
     for (const [index, input] of added.entries()) {
-      assert.equal(input.displayMessage, (Array.isArray(clean) ? clean[index] : clean) ?? text, text);
+      assert.equal(input.displayMessage, text, text);
+      assert.ok(input.message.endsWith(`\n\n${text}`), 'model receives original addressing');
+      const bot = BOTS[input.agentId === 'hatchet' ? 0 : 1];
+      assert.deepEqual(JSON.parse(input.message.split('\n')[1]).recipient, { agentId: input.agentId, botId: bot.id, username: bot.username });
       const connectionId = input.agentId === 'hatchet' ? 'default' : ids[1];
       assert.equal(input.sessionId, connectionId === 'default' ? 'telegram:-100:root' : `telegram:${connectionId}:-100:root`);
       assert.equal(input.idempotencyKey, connectionId === 'default' ? `telegram-update-${update.update_id}` : `telegram-${connectionId}-update-${update.update_id}`);
@@ -295,4 +303,176 @@ test('mapping edits preserve assignment when omitted and null restores the conne
   await assert.rejects(edit({ enabled: true, agentId: null }), /mapping_invalid/);
   assert.deepEqual([...f.settings], before);
   assert.equal((await f.service.publicState()).connections[0].mappings.length, 0);
+});
+
+const joinedUser = (id = 1) => ({ id, is_bot: true, username: 'hatchet_bot' });
+const membership = (id, status = 'member', extra = {}) => ({ update_id: id, my_chat_member: {
+  chat: { id: -100, type: 'supergroup', title: 'Council' }, from: { id: 50, first_name: 'Human' }, date: 1792752000,
+  old_chat_member: { user: joinedUser(), status: 'left' },
+  new_chat_member: { user: joinedUser(), status }, ...extra,
+} });
+
+test('polling explicitly requests messages and own membership updates', async () => {
+  let body;
+  const api = createTelegramApi({ token: 'fixture', fetchImpl: async (_url, init) => {
+    body = JSON.parse(init.body); return { ok: true, json: async () => ({ ok: true, result: [] }) };
+  } });
+  await api.getUpdates();
+  assert.deepEqual(body.allowed_updates, ['message', 'my_chat_member']);
+});
+
+test('own joins discover only root pending admissions per connection without turns or replies', async t => {
+  const f = fixture(); t.after(() => f.service.close()); const ids = await twoBots(f);
+  const join = message(100, undefined, { message_thread_id: 11, new_chat_members: [joinedUser()] });
+  await viaBoth(f, ids, join);
+  let state = await f.service.publicState();
+  assert.equal(state.connections[0].pending.length, 1);
+  assert.equal(state.connections[1].pending.length, 0);
+  assert.equal(state.pending[0].topicId, null);
+  assert.equal(state.pending[0].id, routeId('-100'));
+  await viaBoth(f, ids, join);
+  await viaBoth(f, ids, membership(101));
+  assert.equal((await f.service.publicState()).pending.length, 1);
+  await f.service.approve(state.pending[0].id, {});
+  for (const enabled of [true, false]) {
+    await f.service.updateMapping(routeId('-100'), { enabled });
+    await viaBoth(f, ids, join); await viaBoth(f, ids, membership(102, 'administrator'));
+    state = await f.service.publicState();
+    assert.equal(state.pending.length, 0);
+    assert.equal(state.mappings[0].enabled, enabled);
+  }
+  assert.equal(f.submissions.length, 0);
+  assert.deepEqual(state.deliveries, []);
+  assert.deepEqual(state.connections[1].mappings, []);
+  await f.service.reconcile({ sendMessage: async () => assert.fail('join must not reply') });
+});
+
+test('membership discovery rejects foreign, nonmember, unsupported and malformed observations', async t => {
+  const f = fixture(); t.after(() => f.service.close()); await twoBots(f);
+  const invalid = [
+    ...['left', 'kicked', 'restricted', 'creator', 'unknown'].map(status => membership(1, status)),
+    membership(1, 'restricted', { new_chat_member: { user: joinedUser(), status: 'restricted', is_member: false } }),
+    membership(1, 'member', { new_chat_member: { user: joinedUser(2), status: 'member' } }),
+    membership(1, 'member', { new_chat_member: { user: { id: 1 }, status: 'member' } }),
+    ...['private', 'channel', 'unknown'].map(type => membership(1, 'member', { chat: { id: -100, type } })),
+    membership(1, 'member', { chat: { type: 'group' } }),
+    membership(1, 'member', { chat: { id: {}, type: 'group' } }),
+    membership(1, 'member', { old_chat_member: null }),
+    membership(1, 'member', { from: null }),
+    { ...membership(1), update_id: undefined },
+    { ...membership(1), update_id: 'bad' },
+    message(1, undefined, { new_chat_members: [joinedUser(2)] }),
+    message(1, undefined, { new_chat_members: 'invalid' }),
+    { chat_member: membership(1).my_chat_member }, null, {},
+  ];
+  for (const update of invalid) await f.service.processMessage(update, BOTS[0]);
+  assert.deepEqual((await f.service.publicState()).pending, []);
+  await f.service.processMessage(membership(2, 'restricted', { new_chat_member: { user: joinedUser(), status: 'restricted', is_member: true } }), BOTS[0]);
+  assert.equal((await f.service.publicState()).pending.length, 1);
+  assert.equal(f.submissions.length, 0);
+});
+
+
+test('own membership observations independently discover groups and never submit on approved topics', async t => {
+  const f = fixture(); t.after(() => f.service.close()); const ids = await twoBots(f);
+  for (const [index, status] of ['member', 'administrator'].entries()) {
+    const update = membership(200 + index, status, { chat: { id: -200 - index, type: index ? 'supergroup' : 'group' } });
+    // Membership refreshes of an already-present bot are still discovery evidence.
+    update.my_chat_member.old_chat_member.status = 'member';
+    await f.service.processMessage(update, BOTS[0]);
+    await f.service.processMessage(update, BOTS[0]);
+  }
+  let state = await f.service.publicState();
+  assert.equal(state.pending.length, 2);
+  assert.ok(state.pending.every(item => item.topicId === null));
+  for (const pending of state.pending) await f.service.approve(pending.id, {});
+  const join = message(210, '/new@hatchet_bot', { chat: { id: -200, type: 'group' }, message_thread_id: 22,
+    entities: [{ type: 'bot_command', offset: 0, length: 16 }], new_chat_members: [joinedUser()] });
+  await f.service.processMessage(join, BOTS[0]);
+  await f.service.processMessage(membership(211, 'left', { chat: { id: -200, type: 'group' } }), BOTS[0]);
+  state = await f.service.publicState();
+  assert.equal(state.mappings.length, 2, 'leave notices do not revoke or modify mappings');
+  assert.equal(state.pending.length, 0);
+  assert.equal(f.submissions.length, 0);
+  assert.deepEqual(state.deliveries, []);
+  assert.equal(f.settings.has('telegram-room-history'), false);
+  assert.deepEqual(state.connections.find(item => item.id === ids[1]).pending, []);
+  await f.service.processMessage(membership(212), null);
+  assert.equal((await f.service.publicState()).pending.length, 0, 'missing exact bot identity cannot discover');
+});
+
+test('each connected bot independently discovers the same group without sharing approval', async t => {
+  const f = fixture(); t.after(() => f.service.close()); const ids = await twoBots(f);
+  for (const [index, bot] of BOTS.entries()) {
+    const user = { ...bot, id: Number(bot.id), is_bot: true };
+    await viaBoth(f, ids, membership(300 + index, 'member', {
+      old_chat_member: { user, status: 'left' }, new_chat_member: { user, status: 'member' },
+    }));
+  }
+  let state = await f.service.publicState();
+  assert.deepEqual(state.connections.map(c => c.pending.length), [1, 1]);
+  assert.ok(state.connections.every(c => c.pending[0].id === routeId('-100') && c.pending[0].topicId === null));
+  assert.deepEqual(state.pending[0].requester, { id: '50', name: 'Human', username: null });
+  await f.service.approveConnection(ids[0], state.pending[0].id, {});
+  state = await f.service.publicState();
+  assert.deepEqual(state.connections.map(c => c.pending.length), [0, 1]);
+  assert.deepEqual(state.connections.map(c => c.mappings.length), [1, 0]);
+  assert.equal(f.submissions.length, 0);
+});
+
+
+test('a bare username mention submits a nonempty addressed turn, not an empty discarded ping', async t => {
+  const f = fixture(); t.after(() => f.service.close());
+  await twoBots(f); await admit(f, 'default', BOTS[0]);
+  const text = '@hatchet_bot';
+  await f.service.processMessage(message(800, text, { entities: [mention(text, text)] }), BOTS[0]);
+  assert.equal(f.submissions.length, 1);
+  assert.equal(f.submissions[0].displayMessage, text);
+});
+
+
+test('three basic-group bots share confirmed replies despite different local IDs and an added bot with colliding low IDs', async t => {
+  const f = fixture(); t.after(() => f.service.close());
+  const ids = await twoBots(f);
+  ids.push((await f.service.createConnection({ name: 'Archivist', enabled: false, token: 'three', agentId: 'archivist' })).connections[2].id);
+  const group = { id: -100, type: 'group', title: 'Basic room' };
+  for (const [index, id] of ids.entries()) await admit(f, id, BOTS[index], { chat: group });
+  for (const [index, localId] of [202, 335, 14].entries()) {
+    await f.service.processMessage(message(810 + index, 'one human post', { chat: group, message_id: localId, date: 100 }), BOTS[index], ids[index]);
+  }
+  assert.deepEqual(f.submissions.map(item => item.agentId), ['hatchet', 'smatchet', 'archivist']);
+  const answers = ['Teal reply', 'Magenta reply', 'Archivist reply'];
+  f.context.agents.turns.read = async id => ({ id, status: 'succeeded', result: { answerText: answers[Number(id.split('-')[1]) - 1] } });
+  for (const [index, connectionId] of ids.entries()) await f.service.reconcile({ sendMessage: async () => ({ message_id: [203, 336, 15][index], date: 101 + index }) }, connectionId);
+  assert.equal(f.submissions.length, 3, 'confirmed sends are passive shared context, not new turns');
+  for (const index of [0, 2]) {
+    const text = `@${BOTS[index].username}`;
+    await f.service.processMessage(message(820 + index, text, { chat: group, message_id: index === 0 ? 204 : 16, date: 104, entities: [mention(text, text)] }), BOTS[index], ids[index]);
+    const input = f.submissions.at(-1);
+    assert.equal(input.agentId, ['hatchet', 'smatchet', 'archivist'][index]);
+    const history = JSON.parse(input.message.split('\n')[1]).roomHistory;
+    assert.deepEqual(history.map(item => item.text), ['one human post', ...answers]);
+    assert.deepEqual(history.filter(item => item.speaker.kind === 'bot').map(item => item.speaker.agentId), ['hatchet', 'smatchet', 'archivist']);
+  }
+});
+
+test('a bare multi-bot summons freezes addressing and recipient identity byte-identically across lost response and restart', async t => {
+  const f = fixture(); let service = f.service; t.after(() => service.close());
+  const ids = await twoBots(f); await admit(f, ids[0], BOTS[0]); await admit(f, ids[1], BOTS[1]);
+  let failed = false;
+  f.context.agents.turns.submit = async input => {
+    f.submissions.push(structuredClone(input));
+    if (!failed) { failed = true; throw new Error('lost-response'); }
+    return { turn: { id: 'accepted-once', status: 'queued' } };
+  };
+  const text = '@hatchet_bot @smatchet_bot';
+  const update = message(900, text, { entities: BOTS.slice(0, 2).map(bot => mention(text, `@${bot.username}`)) });
+  await assert.rejects(service.processMessage(update, BOTS[0]), /lost-response/);
+  await service.close(); service = createSwitchboardService({ context: f.context, fetchImpl: f.fetchImpl });
+  await service.processMessage(update, { ...BOTS[0], username: 'renamed_bot' });
+  assert.deepEqual(f.submissions[1], f.submissions[0]);
+  assert.equal(f.submissions[1].displayMessage, text);
+  assert.deepEqual(JSON.parse(f.submissions[1].message.split('\n')[1]).recipient, { agentId: 'hatchet', botId: '1', username: 'hatchet_bot' });
+  await service.processMessage(update, BOTS[0]);
+  assert.equal(f.submissions.length, 2);
 });
