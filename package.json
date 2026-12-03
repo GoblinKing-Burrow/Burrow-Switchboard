@@ -1,6 +1,6 @@
 {
   "name": "burrow-switchboard",
-  "version": "2026.12.02",
+  "version": "2026.12.03",
   "private": true,
   "type": "module",
   "scripts": {
