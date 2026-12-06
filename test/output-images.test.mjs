@@ -173,7 +173,7 @@ for (const kind of ['telegram', 'discord']) {
       assert.equal(call.url, 'https://discord.com/api/v10/channels/400/messages');
       assert.equal(call.payload.content, undefined);
       assert.deepEqual(call.payload.attachments, IMAGES.map((image, id) => ({ id, filename: image.name })));
-      assert.deepEqual(call.payload.allowed_mentions, { parse: [], replied_user: false });
+      assert.deepEqual(call.payload.allowed_mentions, { parse: ['users', 'everyone'], replied_user: false });
       assert.deepEqual(call.payload.message_reference, { message_id: '1000', fail_if_not_exists: false });
       assert.equal(call.payload.nonce, hash('outbound:turn-output:0')); assert.equal(call.payload.enforce_nonce, true);
       assert.deepEqual([...call.form.keys()], ['payload_json', 'files[0]', 'files[1]', 'files[2]']);
@@ -218,7 +218,7 @@ for (const kind of ['telegram', 'discord']) {
       for (const [i, call] of f.calls.entries()) {
         assert.equal(call.url.endsWith('/channels/400/messages'), true);
         assert.equal(call.payload.nonce, hash(`outbound:turn-output:${i}`)); assert.equal(call.payload.enforce_nonce, true);
-        assert.deepEqual(call.payload.allowed_mentions, { parse: [], replied_user: false });
+        assert.deepEqual(call.payload.allowed_mentions, { parse: ['users', 'everyone'], replied_user: false });
         assert.deepEqual(call.payload.message_reference, i === 0 ? { message_id: '1000', fail_if_not_exists: false } : undefined);
       }
       assert.ok(f.calls[0].form); assert.equal(f.calls[1].form, null); assert.equal(f.calls[1].payload.attachments, undefined);
@@ -305,7 +305,7 @@ test('Discord raw API retains chatId fallback, explicit channel precedence, boun
   await api.sendMessage({ chatId: '401', text: '@everyone', nonce: 'x'.repeat(40), replyToMessageId: 'not-a-snowflake' });
   await api.sendMessage({ channelId: '402', chatId: '401', images: [IMAGES[0]] });
   assert.equal(calls[0].url.endsWith('/channels/401/messages'), true); assert.equal(calls[0].payload.nonce.length, 25);
-  assert.equal(calls[0].payload.message_reference, undefined); assert.deepEqual(calls[0].payload.allowed_mentions, { parse: [], replied_user: false });
+  assert.equal(calls[0].payload.message_reference, undefined); assert.deepEqual(calls[0].payload.allowed_mentions, { parse: ['users', 'everyone'], replied_user: false });
   assert.equal(calls[1].url.endsWith('/channels/402/messages'), true); assert.equal(calls[1].payload.nonce, undefined);
   assert.equal(calls[1].payload.message_reference, undefined); await assertFile(calls[1].form.get('files[0]'), IMAGES[0]);
   for (const input of [{ channelId: '400' }, { channelId: '400', text: 'x'.repeat(2001) }, { channelId: '400', text: 'ok', images: {} }, { channelId: 'bad', text: 'ok' }, { channelId: '400', images: Array(11).fill(IMAGES[0]) }]) assert.throws(() => api.sendMessage(input), /discord_response_invalid/);

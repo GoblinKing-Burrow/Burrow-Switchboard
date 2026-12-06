@@ -566,7 +566,7 @@ if (!process.env.BURROW_TRACE_ISOLATION || !process.env.BURROW_POSTGRES_TEST_URL
       } else {
         assert.equal(field, 'files[0]');
         const payload = JSON.parse(upload.form.get('payload_json'));
-        assert.deepEqual(payload.allowed_mentions, { parse: [], replied_user: false });
+        assert.deepEqual(payload.allowed_mentions, { parse: ['users', 'everyone'], replied_user: false });
         assert.equal(payload.attachments.length, 1);
         assert.equal(String(payload.attachments[0].id), '0'); assert.equal(payload.attachments[0].filename, descriptor.name);
         const first = network[0];
@@ -726,7 +726,7 @@ if (!process.env.BURROW_TRACE_ISOLATION || !process.env.BURROW_POSTGRES_TEST_URL
         } else {
           const payload = first.form ? JSON.parse(first.form.get('payload_json')) : first.json;
           assert.deepEqual(payload.message_reference, { message_id: String(500 + n), fail_if_not_exists: false });
-          assert.deepEqual(payload.allowed_mentions, { parse: [], replied_user: false });
+          assert.deepEqual(payload.allowed_mentions, { parse: ['users', 'everyone'], replied_user: false });
         }
       }
       assert.notEqual(receipts[0].runId, receipts[1].runId);

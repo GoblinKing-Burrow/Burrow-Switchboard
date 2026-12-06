@@ -8,7 +8,7 @@ For text or image output, Switchboard writes an outbound `sending` record **befo
 
 **Unknown outcomes are not automatically resent.** This intentionally favors avoiding duplicate messages. Telegram answers are split into 4,000-Unicode-code-point chunks; Discord answers into at most 2,000-UTF-16-unit chunks. Some chunks might have arrived before a later chunk failed. Inspect the provider channel before taking any manual follow-up action. The current UI/API has no retry, replay or delivery-reset operation. A new user message is a new agent turn, not a retry of the old reply, and could repeat side effects.
 
-Telegram answers are sent without a parse mode. Discord sends message content with allowed mentions suppressed; Discord Markdown can still render, so this is not a formatting-disabled mode. The first chunk replies to the originating message where possible; later chunks go to the same route without that reply reference. Discord does not blindly retry ambiguous REST message sends.
+Telegram answers are sent without a parse mode. Discord allows explicit user/bot and `@everyone`/`@here` mentions, while suppressing role mentions and automatic reply pings; Discord Markdown can still render, so this is not a formatting-disabled mode. The first chunk replies to the originating message where possible; later chunks go to the same route without that reply reference. Discord does not blindly retry ambiguous REST message sends.
 
 ## Multiple connections
 
@@ -19,6 +19,8 @@ Select the intended bot in **Settings → Switchboard → Configuration** for co
 The Telegram poller obtains bot identity, reconciles existing turns, then requests new messages. Defaults are a 15-second Telegram long-poll timeout, 2-second disabled/missing-token wait and 3-second error retry wait. These are not hard end-to-end latency guarantees. New answers may wait for the current poll to finish before reconciliation.
 
 The Discord worker validates bot identity, connects to the outbound Gateway WebSocket, heartbeats/resumes on reconnect when possible and reconciles Core turns on a separate timer. Its outbound REST sends remain write-ahead tracked; a restart or uncertain result does not automatically resend. Check Message Content intent and channel/thread access if text never arrives. Neither transport requires an inbound webhook.
+
+A Gateway rejection for disallowed intents (`4014` / `discord_gateway_intents_disallowed`) does not mean the saved token is invalid. Enable **Message Content Intent** for that application in the Discord Developer Portal and leave **Receive messages** enabled. Switchboard automatically retries a fresh Gateway identification with the same saved token after 30 seconds, backing off through 1, 2 and 4 minutes to a 5-minute maximum while rejection continues. Discord's session-start limits can require a longer wait. The error remains visible during reconnect and clears after the Gateway authenticates successfully, not merely after a successful REST token check. To retry immediately, turn Receive messages off and save, then on and save; do not clear/re-enter a valid token. Invalid-token and other fatal Gateway configuration errors still stop rather than looping.
 
 Disabling polling/the gateway pauses both ingestion and reconciliation. Clearing the token additionally removes the secret. Existing Core turns are not canceled by those settings actions. Shutdown aborts network work and waits for the service loop/serialized queue to finish.
 
@@ -41,7 +43,7 @@ For Discord, check each bot's Message Content intent, View Channels, Send Messag
 | Symptom | Check and action |
 | --- | --- |
 | No pending request | Correct bot identity and healthy polling/gateway; check actual text sent to exact route, Telegram privacy or Discord intent/permissions and private-thread membership; use **Refresh** in Settings; idle visible pages also refresh automatically when no edit/dialog is active |
-| Approved, but no reply | Send a **new** message; check mapping enabled and selected agent; Telegram groups broadcast when no known bot is targeted; Discord guild channels/threads require a human mention/reply. Check inherited assignment and parent access as well as explicit overrides |
+| Approved, but no reply | Send a **new** message; check mapping enabled and selected agent; Telegram groups broadcast when no known bot is targeted; Discord guild channels/threads require a human mention/reply, an explicit bot-authored body @mention, or a resolved `@everyone`/`@here` broadcast. Check inherited assignment and parent access as well as explicit overrides |
 | Core unavailable warning | Host lacks external-turn submit/read; use a compatible Core before retrying a harmless fresh message |
 | `telegram_token_missing` | Configure a token or disable polling |
 | `telegram_auth_failed` | Verify bot token validity privately; 401/403 are mapped to this code |
@@ -51,7 +53,8 @@ For Discord, check each bot's Message Content intent, View Channels, Send Messag
 | `telegram_image_too_large` | Telegram image exceeded the hosted Bot API 20 MiB download limit; send a smaller image. No text-only turn was submitted |
 | `telegram_image_download_failed` | Check Telegram connectivity/file availability; send a fresh image after fixing it. Failure details and token-bearing URLs are deliberately redacted |
 | `telegram_backlog_full` | All 200 records are protected uncertain submissions; inspect Core and resolve the backlog before ingesting more work |
-| `discord_gateway_intents_disallowed` / `discord_gateway_auth_failed` | Enable Message Content in the Discord application or check token; inspect connection health after reconnect |
+| `discord_gateway_intents_disallowed` | Enable Message Content Intent in the Discord Developer Portal; Switchboard retries with the saved token and clears the error after successful Gateway authentication. Token deletion/re-entry is unnecessary |
+| `discord_gateway_auth_failed` | Check the selected application's token and Gateway configuration; this fatal failure does not automatically retry. After correcting it, restart Receive messages using the existing saved token, or replace the token only if it is invalid |
 | `discord_token_missing` / `discord_auth_failed` / `discord_token_validation_failed` | Check the selected bot's write-only credential privately |
 | `discord_rate_limited` / `discord_gateway_unavailable` / `discord_request_failed` | Check outbound network/Discord availability and allow retry/reconnect; do not expose credentials |
 | `discord_backlog_full` | Review unresolved/unknown deliveries and Core progress; no automatic reset/replay operation is provided. Do not clear state or resubmit work blindly |
@@ -82,7 +85,7 @@ A lost acceptance response is different: exact frozen input stays pending under 
 
 ## Discord images
 
-On an approved DM, send up to four PNG/JPEG/GIF/WebP attachments with or without text; in a guild/channel/thread, include the ordinary human mention/reply to this bot. The total download limit is 20 MiB. Only exact `cdn.discordapp.com` and `media.discordapp.net` HTTPS attachment URLs are accepted; downloads have no bot authorization and reject redirects. Declared/HTTP image MIME must match recognized bytes. A signed CDN URL is not retained as replay input. Approval does not replay an initial admission image: send a fresh message afterward.
+On an approved DM, send up to four PNG/JPEG/GIF/WebP attachments with or without text; in a guild/channel/thread, include a human mention/reply, an explicit body @mention from a peer bot, or a resolved `@everyone`/`@here` broadcast. The total download limit is 20 MiB. Only exact `cdn.discordapp.com` and `media.discordapp.net` HTTPS attachment URLs are accepted; downloads have no bot authorization and reject redirects. Declared/HTTP image MIME must match recognized bytes. A signed CDN URL is not retained as replay input. Approval does not replay an initial admission image: send a fresh message afterward.
 
 `discord_image_download_failed`, `discord_image_unsupported`, `discord_image_too_large`, and `discord_image_too_many` indicate the whole input failed before Core submission, not a caption-only fallback. Fix the input/connectivity and send a fresh message. Uncertain Core submissions keep exact private bytes until accepted or interrupted; mapping removal/reassignment, `/new`, or cancellation clears frozen bytes. Discord also bounds serialized delivery state to 32,000,000 bytes and protects unresolved/unknown work rather than evicting it to fit another image.
 

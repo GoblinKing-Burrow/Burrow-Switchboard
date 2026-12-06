@@ -698,6 +698,26 @@ test('Controls have accessible names and selected unavailable agents remain visi
   assert.equal(selectOptionWithText(select, 'Sleepy (unavailable)').disabled, true);
 });
 
+test('Discord intent error explains recovery and clears on healthy refresh without changing configuration', async t => {
+  const initial = config();
+  initial.connections[1].transport = { enabled: true, health: 'error', polling: 'stopped', error: 'discord_gateway_intents_disallowed' };
+  const f = setup(t, { initial });
+  await settle(); await openBot(f, 'Alerts');
+  const alert = need(byAttr(f.root, 'p', 'role', 'alert'), 'Discord intent error');
+  assert.match(alert.textContent, /Enable Message Content Intent in the Discord Developer Portal/);
+  assert.match(alert.textContent, /retry with the saved token; no need to re-enter it/);
+  assert.equal(input(form(f.root, 'Edit bot'), 'switchboard-token').value, '');
+  const before = clone(f.state());
+  f.state().connections[1].transport = { enabled: true, health: 'healthy', polling: 'connected' };
+  const healthy = clone(f.state());
+  await click(button(f.root, 'Refresh'));
+  assert.equal(byAttr(f.root, 'p', 'role', 'alert'), undefined);
+  assert.equal(input(form(f.root, 'Edit bot'), 'switchboard-token').value, '');
+  assert.equal(f.state().connections[1].tokenConfigured, before.connections[1].tokenConfigured);
+  assert.deepEqual(f.state(), healthy, 'refresh must not mutate configuration');
+  assert.deepEqual(writes(f.calls), [], 'refresh must not write token or configuration');
+});
+
 test('Initial read error is retryable; later refresh errors keep the usable editor and draft', async t => {
   let reads = 0;
   const f = setup(t, { onRequest: ({ call, state }) => {

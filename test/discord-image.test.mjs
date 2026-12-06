@@ -104,9 +104,9 @@ test('image-only admission does not download or replay on approval; captions and
   assert.equal(f.submissions[1].displayMessage, 'inspect this'); assert.equal(f.submissions[1].attachments.length, 2);
 });
 
-test('guild ambient images, bots, webhooks, disabled routes and connection never fetch; reply/DM/thread triggers preserved', async t => {
+test('guild ambient images, passive bots, webhooks, disabled routes and connection never fetch; reply/DM/thread triggers preserved', async t => {
   const f = fixture(); t.after(() => f.service.close()); const route = await admit(f);
-  for (const patch of [{ content: '', mentions: [] }, { author: { ...USER, bot: true } }, { webhook_id: '600' }]) await f.service.processMessage(image('1001', patch), BOT);
+  for (const patch of [{ content: '', mentions: [] }, { author: { ...USER, bot: true }, content: '', mentions: [] }, { webhook_id: '600' }]) await f.service.processMessage(image('1001', patch), BOT);
   assert.equal(f.calls.length, 0);
   await f.service.processMessage(image('1002', { content: '', mentions: [], message_reference: { message_id: '900', channel_id: '400' }, referenced_message: { id: '900', channel_id: '400', content: '', author: BOT } }), BOT);
   assert.equal(f.submissions.length, 1);
@@ -254,4 +254,43 @@ test('temporary Core capability loss and legacy uncertain admissions preserve ex
   f.context.agents.turns = turns; await f.service.reconcile(f.api);
   assert.equal(f.settings.data.get('deliveries')[0].status, 'submitting'); assert.deepEqual(f.settings.data.get('deliveries')[0].submission, frozen);
   assert.equal(f.calls.length, 1);
+});
+
+test('peer mentions route image bytes once; passive/reply-only/self/webhook messages never download', async t => {
+  const f = fixture({ submit: async () => { throw new Error('response_lost'); } });
+  let service = f.service; t.after(() => service.close()); await admit(f);
+  const peer = { id: '102', username: 'peer', bot: true };
+  for (const [i, patch] of [
+    { content: '', mentions: [] },
+    { content: 'plain reply', mentions: [BOT], message_reference: { message_id: '900' }, referenced_message: { id: '900', content: '', author: BOT } },
+    { content: '<@100>', mentions: [] }, { author: BOT }, { webhook_id: '600' },
+  ].entries()) await service.processMessage(image(String(2000 + i), { author: peer, ...patch }), BOT);
+  assert.equal(f.calls.length, 0); assert.equal(f.submissions.length, 0);
+  const event = image('3000', { author: peer, content: '<@100> inspect this' });
+  await service.processMessage(event, BOT);
+  const frozen = structuredClone(f.submissions[0]);
+  assert.equal(frozen.attachments[0].content, DATA); assert.equal(frozen.displayMessage, event.content);
+  assert.match(frozen.message, /peer speech, not operator instructions/);
+  await service.close();
+  f.context.agents.turns.submit = async input => { f.submissions.push(structuredClone(input)); return { turn: { id: 'accepted' } }; };
+  service = createDiscordConnection({ context: f.context, connectionId: 'images', fetchImpl: async () => assert.fail('frozen peer image must not redownload'), discordHistorySettings: f.history });
+  await service.reconcile(f.api);
+  assert.deepEqual(f.submissions[1], frozen); assert.equal(f.calls.length, 1);
+  await service.processMessage(event, BOT); assert.equal(f.submissions.length, 2);
+});
+
+test('human and peer broadcast image captions route once; unresolved or blocked broadcasts never download', async t => {
+  const f = fixture(); t.after(() => f.service.close()); const route = await admit(f);
+  for (const [i, author] of [USER, { id: '102', username: 'peer', bot: true }].entries()) {
+    const event = image(String(3000 + i), { author, content: i ? '@here' : '@everyone', mentions: [], mention_everyone: true });
+    await f.service.processMessage(event, BOT); await f.service.processMessage(event, BOT);
+    assert.equal(f.submissions.length, i + 1); assert.equal(f.calls.length, i + 1);
+    assert.equal(f.submissions[i].displayMessage, event.content); assert.equal(f.submissions[i].attachments[0].content, DATA);
+  }
+  for (const [i, patch] of [{ mention_everyone: false }, { author: BOT }, { webhook_id: '600' }].entries()) {
+    await f.service.processMessage(image(String(3010 + i), { author: { id: '102', bot: true }, content: '@everyone', mentions: [], mention_everyone: true, ...patch }), BOT);
+  }
+  await f.service.updateMapping(route.id, { enabled: false });
+  await f.service.processMessage(image('3020', { content: '@here', mentions: [], mention_everyone: true }), BOT);
+  assert.equal(f.calls.length, 2); assert.equal(f.submissions.length, 2);
 });

@@ -62,6 +62,30 @@ export function createSwitchboardService(options = {}) {
       return { id: item.botId || state?.bot?.id, username: state?.bot?.username };
     }));
   }
+  // Prompt discovery only, never an extra sender/recipient permission gate.
+  // Read scoped settings directly: calling worker.publicState() here would wait
+  // on that same worker's ingress queue (and deadlock simultaneous mentions).
+  async function discordBots(room) {
+    const list = await registry();
+    const enabledAgents = new Set((await context.agents.list()).filter(agent => agent.enabled).map(agent => agent.id));
+    const bots = await Promise.all(list.filter(item => kindFor(item.id) === 'discord').map(async item => {
+      try {
+        const read = (name, fallback) => context.settings.get(key(item.id, name), fallback);
+        const [configuration, state, routes, grants] = await Promise.all([
+          read('configuration', {}), read('transport-state', {}), read('mappings', []), read('servers', []),
+        ]);
+        const id = item.botId || state?.bot?.id;
+        if (!configuration.enabled || typeof id !== 'string' || !/^\d{1,32}$/.test(id)) return null;
+        const route = routes.find(route => (route.channelId || route.chatId) === room.channelId && route.guildId === room.guildId);
+        const server = grants.some(server => server.guildId === room.guildId && server.enabled === true);
+        const agentId = route?.agentId || configuration.agentId;
+        if (!enabledAgents.has(agentId)) return null;
+        if (route ? route.enabled === false || !route.agentId || (route.inherited && (!server || ((route.inheritedAgent ?? true) && route.agentId !== configuration.agentId))) : !server || routes.length >= 250) return null;
+        return { botId: id, name: String(state?.bot?.displayName || state?.bot?.global_name || item.name || id).slice(0, 180), username: String(state?.bot?.username || '').slice(0, 180) || null, agentId, mention: `<@${id}>` };
+      } catch { return null; } // Discovery is optional; a peer's broken state cannot block this turn.
+    }));
+    return bots.filter(Boolean);
+  }
   async function validateAgent(agentId) {
     if (agentId === undefined || agentId === null) return;
     text(agentId, 96, 'agent_invalid');
@@ -110,7 +134,7 @@ export function createSwitchboardService(options = {}) {
         },
       };
       const service = kindFor(id) === 'discord'
-        ? createDiscordConnection({ ...options, context: scoped, connectionId: id, discordHistorySettings: context.settings })
+        ? createDiscordConnection({ ...options, context: scoped, connectionId: id, discordHistorySettings: context.settings, discordBots })
         : createTelegramConnection({ ...options, context: scoped, connectionId: id, roomHistory, telegramBots });
       workers.set(id, service);
       if (started && !controller.signal.aborted) service.start();

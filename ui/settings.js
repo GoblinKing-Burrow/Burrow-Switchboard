@@ -26,6 +26,7 @@ function message(error, fallback) {
     agent_disabled: 'That goblin is disabled. Choose an enabled goblin.',
     telegram_auth_failed: 'Telegram rejected this token. Check the token from BotFather.',
     discord_auth_failed: 'Discord rejected this token. Check the token in the Developer Portal.',
+    discord_gateway_intents_disallowed: 'Enable Message Content Intent in the Discord Developer Portal. Switchboard will retry with the saved token; no need to re-enter it.',
     telegram_bot_changed_add_connection: 'That token belongs to a different bot. Use Add bot instead.',
     discord_bot_changed_add_connection: 'That token belongs to a different bot. Use Add bot instead.',
     telegram_bot_already_connected: 'This Telegram bot is already connected.',

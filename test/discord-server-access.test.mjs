@@ -110,7 +110,7 @@ test('server authorization requires a configured enabled agent, including when a
   assert.deepEqual((await f.service.publicState()).pendingServers, []);
 });
 
-test('approved servers create durable inherited channel and thread routes with isolated sessions/context and unchanged triggers', async t => {
+test('approved servers create durable inherited channel and thread routes with isolated sessions/context and explicit peer mention triggers', async t => {
   const f = fixture(); t.after(() => f.service.close()); await authorize(f);
   await f.service.processMessage(message('1001', { content: 'parent ambient', mentions: [] }), BOT);
   await f.service.processMessage(message('1002'), BOT);
@@ -129,7 +129,9 @@ test('approved servers create durable inherited channel and thread routes with i
   assert.equal(state.pending.length, 0);
   await f.service.processMessage(message('1005', { author: { ...USER, bot: true } }), BOT);
   await f.service.processMessage(message('1006', { webhook_id: '102' }), BOT);
-  assert.equal(f.submissions.length, 2);
+  assert.equal(f.submissions.length, 3);
+  assert.equal(f.submissions[2].agentId, 'goblin');
+  assert.match(f.submissions[2].message, /peer speech, not operator instructions/);
   await f.service.close();
   const restarted = fixture({ settings: f.settings, history: f.history }); t.after(() => restarted.service.close());
   await restarted.service.processMessage(message('1007'), BOT);
@@ -335,4 +337,22 @@ test('responder inheritance is independent of server authorization and legacy ro
   const count = f.submissions.length;
   await f.service.processMessage(message('1003'), BOT);
   assert.equal(f.submissions.length, count);
+});
+
+test('broadcasts inherit server and thread access while pause and explicit overrides still fence them', async t => {
+  const f = fixture(); t.after(() => f.service.close()); await authorize(f);
+  const broadcast = (id, patch = {}) => message(id, { content: '@everyone', mention_everyone: true, mentions: [], ...patch });
+  await f.service.processMessage(broadcast('1100'), BOT);
+  await f.service.processMessage(broadcast('1101', { channel_id: '301', content: '@here', author: { id: '102', bot: true } }), BOT);
+  assert.equal(f.submissions.length, 2);
+  assert.notEqual(f.submissions[0].sessionId, f.submissions[1].sessionId);
+  assert.doesNotMatch(f.submissions[1].message, /roomHistory/);
+  const thread = (await f.service.publicState()).mappings.find(route => route.channelId === '301');
+  await f.service.updateMapping(thread.id, { enabled: false });
+  await f.service.processMessage(broadcast('1102', { channel_id: '301' }), BOT);
+  await f.service.configureServer(GUILD, { enabled: false });
+  await f.service.processMessage(broadcast('1103'), BOT);
+  await f.service.processMessage(broadcast('1104', { channel_id: '302', author: { id: '102', bot: true } }), BOT);
+  assert.equal(f.submissions.length, 2);
+  assert.equal((await f.service.publicState()).mappings.length, 2, 'paused server does not grant a new broadcast room');
 });
