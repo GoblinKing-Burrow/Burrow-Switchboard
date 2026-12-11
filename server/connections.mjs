@@ -178,7 +178,18 @@ export function createSwitchboardService(options = {}) {
   }
   async function archiveState() {
     const list = await registry();
-    const snapshot = await archive.snapshot(() => Promise.all(list.map(async connection => ({ connection: { ...connection, transport: kindFor(connection.id) }, deliveries: await context.settings.get(key(connection.id, 'deliveries'), []) }))));
+    const snapshot = await archive.snapshot(async () => {
+      const sources = [];
+      const batchSize = 8;
+      for (let i = 0; i < list.length; i += batchSize) {
+        const batch = list.slice(i, i + batchSize);
+        sources.push(...await Promise.all(batch.map(async connection => ({
+          connection: { ...connection, transport: kindFor(connection.id) },
+          deliveries: await context.settings.get(key(connection.id, 'deliveries'), []),
+        }))));
+      }
+      return sources;
+    });
     archiveRetry = false;
     if (archiveError) await context.settings.set('archive-history-gap', true);
     const captureGap = archiveError || await context.settings.get('archive-history-gap', false);

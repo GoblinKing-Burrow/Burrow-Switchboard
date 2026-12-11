@@ -321,3 +321,13 @@ test('Coverage-only polling updates reader limits without changing selected hist
   assert.doesNotMatch(reader.textContent, /10000|8000000/);
   assert.equal(reader.children[1].scrollTop, 41);
 });
+
+for (const empty of [true, false]) test(`Room context policy is separate from Archive coverage (${empty ? 'empty' : 'populated'})`, async t => {
+  const state = snapshot(); if (empty) state.records = [];
+  const f = mount(t, state); await settle();
+  const pane = named(f.root, 'section', 'Switchboard historical work');
+  const notes = byTag(pane, 'p').filter(node => node.textContent.includes('Room context keeps up to 50'));
+  assert.equal(notes.length, 1);
+  assert.match(notes[0].textContent, /Storage limits can shorten that window.*not a room transcript.*can’t recover passive messages/);
+  assert.ok(byTag(pane, 'p').some(node => node !== notes[0] && /older history may be missing/i.test(node.textContent)));
+});

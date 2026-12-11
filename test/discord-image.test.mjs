@@ -167,7 +167,7 @@ test('stop resolves frozen admission, cancels owned receipt after input reclamat
   await f.service.processInteraction(command('2000', 'stop'), BOT, f.api);
   assert.deepEqual(f.cancelled, ['receipt']); assert.equal(f.calls.length, 1);
   const item = f.settings.data.get('deliveries')[0]; assert.equal(item.status, 'interrupted'); assert.equal(item.submission, null);
-  assert.match(f.edits[0], /Cancellation requested for 1/);
+  assert.match(f.edits[0], /Cancellation request acknowledged: 1/);
   await f.service.processMessage(image('1001'), BOT); assert.equal(f.submissions.length, 2);
 });
 
@@ -209,11 +209,12 @@ test('full frozen ledger rejects new image without eviction; aggregate data fits
   assert.ok(Buffer.byteLength(JSON.stringify(f.settings.data.get('deliveries'))) < 32_000_000);
   assert.ok(item.submission.attachments[0].content.length < 30_000_000);
   // A second frozen image cannot fit; the first remains byte-for-byte unchanged.
-  await assert.rejects(f.service.processMessage(image('1002', { attachments: [attachment({ size: bytes.length })] }), BOT), /discord_backlog_full/);
+  await f.service.processMessage(image('1002', { attachments: [attachment({ size: bytes.length })] }), BOT);
+  assert.deepEqual(f.calls.filter(c => c.url.endsWith('/messages')).map(c => JSON.parse(c.init.body).content), ['Switchboard is at capacity. This message wasn’t submitted.']);
   assert.deepEqual(f.settings.data.get('deliveries'), [item]); assert.equal(f.submissions.length, 1);
   const frozen = Array.from({ length: 200 }, (_, n) => ({ id: `in:old-${n}`, status: 'submitting', submission: { message: 'frozen' } }));
   f.settings.data.set('deliveries', frozen);
-  await assert.rejects(f.service.processMessage(image('1003'), BOT), /discord_backlog_full/); assert.deepEqual(f.settings.data.get('deliveries'), frozen);
+  await f.service.processMessage(image('1003'), BOT); assert.deepEqual(f.settings.data.get('deliveries'), frozen);
 });
 
 test('invalid mapping edits do not abort an authorized download; stream cancellation cannot hang the queue', { timeout: 3000 }, async t => {

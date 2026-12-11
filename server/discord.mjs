@@ -16,6 +16,9 @@ export const DISCORD_COMMANDS = Object.freeze([
     { name: 'selection', description: 'Model (omit to show current selection)', type: 3, required: false, autocomplete: true },
   ] },
 ]);
+class DiscordBacklogFull extends Error { constructor() { super('discord_backlog_full'); } }
+const MAPPING_FULL = Symbol('mapping limit reached');
+const MAPPING_FULL_NOTICE = 'Switchboard can’t route this channel: the 250-mapping limit has been reached.';
 const HISTORY_KEY = 'discord-room-history';
 const historyQueues = new WeakMap();
 const hash = value => createHash('sha256').update(value).digest('hex').slice(0, 24);
@@ -64,7 +67,7 @@ function sleep(ms, signal) {
 /** Raw Discord REST v10. Never automatically retry an ambiguous message POST. */
 export function createDiscordApi({ token, fetchImpl = fetch } = {}) {
   if (typeof token !== 'string' || !token.trim()) throw new Error('discord_token_missing');
-  async function call(method, path, body, { signal, deadline = 15_000, anonymous = false } = {}) {
+  async function call(method, path, body, { signal, retryRateLimit = true, deadline = 15_000, anonymous = false } = {}) {
     const requestSignal = AbortSignal.any([AbortSignal.timeout(deadline), ...(signal ? [signal] : [])]);
     for (let attempt = 0; ; attempt++) {
       let response;
@@ -79,7 +82,7 @@ export function createDiscordApi({ token, fetchImpl = fetch } = {}) {
         let payload; try { payload = await waitForTransport(requestSignal, () => response.json()); } catch {}
         const seconds = Number(payload?.retry_after ?? response.headers?.get?.('retry-after'));
         // Discord explicitly rejected this request: retry is safe, unlike a timeout/5xx on POST.
-        if (deadline > 3000 && attempt < 2 && Number.isFinite(seconds) && seconds >= 0 && seconds <= 10) {
+        if (retryRateLimit && deadline > 3000 && attempt < 2 && Number.isFinite(seconds) && seconds >= 0 && seconds <= 10) {
           await sleep(Math.max(50, seconds * 1000), requestSignal); continue;
         }
         throw new Error('discord_rate_limited');
@@ -110,7 +113,7 @@ export function createDiscordApi({ token, fetchImpl = fetch } = {}) {
     getMe: options => call('GET', '/users/@me', undefined, options),
     getGatewayBot: options => call('GET', '/gateway/bot', undefined, options),
     getChannel: (channelId, options) => call('GET', channelPath(channelId), undefined, options),
-    sendMessage: ({ channelId, chatId, text: content = '', images = [], replyToMessageId, nonce, signal }) => {
+    sendMessage: ({ channelId, chatId, text: content = '', images = [], replyToMessageId, nonce, signal, retryRateLimit }) => {
       if (typeof content !== 'string' || content.length > 2000 || !Array.isArray(images) || images.length > OUTPUT_IMAGE_LIMITS.count || (!content && !images.length)) fail('discord_response_invalid');
       let total = 0;
       for (const image of images) { validateOutputImage(image); total += image.bytes.length; }
@@ -126,7 +129,7 @@ export function createDiscordApi({ token, fetchImpl = fetch } = {}) {
         body = new FormData(); body.set('payload_json', JSON.stringify(payload));
         images.forEach((image, id) => body.set(`files[${id}]`, new Blob([image.bytes], { type: image.mimeType }), image.name));
       }
-      return call('POST', `${channelPath(channelId ?? chatId)}/messages`, body, { signal });
+      return call('POST', `${channelPath(channelId ?? chatId)}/messages`, body, { signal, retryRateLimit });
     },
   });
 }
@@ -244,7 +247,7 @@ export function createDiscordConnection(options = {}) {
       // Never evict an unresolved submission or ambiguous send to make room.
       while (list.length >= 200) {
         const removable = list.findLastIndex(entry => DONE.has(entry.status) && entry.status !== 'unknown' && (!entry.submission || entry.turnId));
-        if (removable < 0) throw new Error('discord_backlog_full');
+        if (removable < 0) throw new DiscordBacklogFull();
         list.splice(removable, 1);
       }
       list.unshift(record);
@@ -253,7 +256,7 @@ export function createDiscordConnection(options = {}) {
     // not just image metadata; never evict unresolved or ambiguous work for bytes.
     while (Buffer.byteLength(JSON.stringify(list)) > 32_000_000) {
       const removable = list.findLastIndex(entry => entry.id !== record.id && DONE.has(entry.status) && entry.status !== 'unknown' && (!entry.submission || entry.turnId));
-      if (removable < 0) throw new Error('discord_backlog_full');
+      if (removable < 0) throw new DiscordBacklogFull();
       list.splice(removable, 1);
     }
     await put('deliveries', list); return record;
@@ -313,11 +316,15 @@ export function createDiscordConnection(options = {}) {
       await put('servers', saved.map(item => item.guildId === event.guild_id ? { ...item, name } : item));
     }
   }
+  async function messageApi() {
+    if (currentApi) return currentApi;
+    const token = await context.secrets.get('discord-bot-token');
+    return token ? createDiscordApi({ token, fetchImpl }) : null;
+  }
   async function channelFor(event, gen) {
     let channel = event.channel || null;
     if (!channel) {
-      const token = currentApi ? null : await context.secrets.get('discord-bot-token');
-      const api = currentApi || (token ? createDiscordApi({ token, fetchImpl }) : null);
+      const api = await messageApi();
       if (api && valid(gen)) { try { channel = await api.getChannel(event.channel_id, { signal: abort.signal }); } catch {} }
     }
     return channel;
@@ -332,7 +339,8 @@ export function createDiscordConnection(options = {}) {
     const channel = await channelFor(event, gen);
     if (!valid(gen) || (channel?.guild_id && channel.guild_id !== event.guild_id)) return null;
     const routes = await mappings();
-    if (routes.length >= 250) return null;
+    if (!await serverEnabled(event.guild_id) || !valid(gen)) return null;
+    if (routes.length >= 250) return MAPPING_FULL;
     const route = {
       id: hash(`discord:${event.guild_id}:${event.channel_id}`), chatId: event.channel_id, channelId: event.channel_id, guildId: event.guild_id,
       topicId: null, chatTitle: bounded(channel?.name || event.channel_name || event.channel_id, 180),
@@ -340,7 +348,6 @@ export function createDiscordConnection(options = {}) {
       parentId: snowflake(channel?.parent_id) ? channel.parent_id : null,
       agentId: configuration.agentId, enabled: true, inherited: true, approvedAt: stamp(clock),
     };
-    if (!await serverEnabled(event.guild_id) || !valid(gen)) return null;
     await put('mappings', [route, ...routes]);
     await put('pending-admissions', (await pending()).filter(item => item.id !== route.id));
     return route;
@@ -380,6 +387,20 @@ export function createDiscordConnection(options = {}) {
     if (!message.content.trim() && !hasAttachments) return;
     const mapping = await inheritedRoute(message, gen);
     const machine = message.author.bot === true || Boolean(message.webhook_id);
+    const mentioned = Array.isArray(message.mentions) && message.mentions.some(user => user?.id === bot.id);
+    if (mapping === MAPPING_FULL) {
+      if (!machine && !message.author.system && message.author.id !== bot.id && mentioned) {
+        const api = await messageApi();
+        if (api && await serverEnabled(message.guild_id) && valid(gen)) {
+          const signal = AbortSignal.any([abort.signal, guildSignal(message.guild_id)]);
+          // A failed advisory reply must not force gateway replay or block later events.
+          try {
+            await api.sendMessage({ channelId: message.channel_id, text: MAPPING_FULL_NOTICE, replyToMessageId: message.id, nonce: hash(`capacity:${connectionId}:${message.id}`), signal });
+          } catch {}
+        }
+      }
+      return;
+    }
     if (!await routeEnabled(mapping)) {
       if (mapping || machine || !valid(gen)) return;
       const channel = await channelFor(message, gen);
@@ -400,7 +421,6 @@ export function createDiscordConnection(options = {}) {
     if (mapping.historyAfter && compare(message.id, mapping.historyAfter) <= 0) return;
     await history.record(mapping, message, connectionId);
     if (!valid(gen) || message.author.id === bot.id || message.webhook_id) return;
-    const mentioned = Array.isArray(message.mentions) && message.mentions.some(user => user?.id === bot.id);
     // Discord resolves both @everyone and @here into mention_everyone (not
     // individual entries in mentions). Trust its flag, not a raw-text lookalike;
     // each receiving approved bot handles the broadcast on its existing route.
@@ -456,7 +476,16 @@ export function createDiscordConnection(options = {}) {
     };
     const item = { ...base, sessionId: submission.sessionId, submission, submissionAttempted: false, status: 'submitting', error: null };
     if (!valid(gen) || !await mappingFor(item)) return;
-    await replace(item);
+    try { await replace(item); } catch (error) {
+      if (!(error instanceof DiscordBacklogFull)) throw error;
+      // Admission never committed. This advisory is not an outbound delivery.
+      try {
+        const api = await messageApi();
+        if (api && await mappingFor(item) && valid(gen)) await api.sendMessage({ channelId: item.channelId, replyToMessageId: message.id,
+          text: 'Switchboard is at capacity. This message wasn’t submitted.', retryRateLimit: false, signal: abort.signal });
+      } catch { /* A failed notice must not trigger Gateway replay. */ }
+      return;
+    }
     if (coreAvailable()) await submit(item, gen);
   }
   const sessionFor = route => route.sessionId || `discord:${connectionId}:${route.channelId || route.chatId}`;
@@ -465,6 +494,7 @@ export function createDiscordConnection(options = {}) {
     if (!await active(gen)) return null;
     await observeGuild(event, gen);
     const route = await inheritedRoute(event, gen);
+    if (route === MAPPING_FULL) return route;
     return await routeEnabled(route) ? route : null;
   }
   function canChange(event) {
@@ -474,7 +504,11 @@ export function createDiscordConnection(options = {}) {
   async function modelChoices() {
     const inventory = await context.models?.list?.();
     return (Array.isArray(inventory) ? inventory : []).filter(item => typeof item.connectionId === 'string' && typeof item.model === 'string')
-      .map(item => ({ ...item, value: `${item.connectionId}:${item.model}` })).filter(item => item.value.length <= 100);
+      .map(item => {
+        const label = `${item.connectionId}:${item.model}`;
+        const value = label.length <= 100 ? label : `m1:${createHash('sha256').update(JSON.stringify([item.connectionId, item.model])).digest('base64url')}`;
+        return { ...item, label, value };
+      });
   }
   async function runCommand(event, gen) {
     const route = await commandRoute(event, gen);
@@ -482,6 +516,7 @@ export function createDiscordConnection(options = {}) {
     const name = event.data.name;
     const selection = event.data.options?.find(item => item.name === 'selection')?.value;
     if ((['stop', 'new'].includes(name) || (name === 'model' && selection !== undefined)) && !canChange(event)) return 'Manage Server or Administrator permission is required.';
+    if (route === MAPPING_FULL) return MAPPING_FULL_NOTICE;
     if (name === 'help') return '/help — commands\n/status — channel status\n/stop — cancel this session’s pending turns\n/new — fresh session, keeping old history\n/model — show model; select an autocomplete choice to change it. Changes require Manage Server/Administrator in servers.';
     if (name === 'status') {
       const pendingTurns = (await deliveries()).filter(item => scoped(item, route));
@@ -494,7 +529,7 @@ export function createDiscordConnection(options = {}) {
     }
     if (name === 'stop') {
       if (!context.agents.turns?.cancel) return 'Upgrade Core before using /stop.';
-      let count = 0, unresolved = 0;
+      let finished = 0, acknowledged = 0, unconfirmed = 0, unresolved = 0;
       for (let item of await deliveries()) {
         if (!scoped(item, route) || !await active(gen)) continue;
         // Resolve an ambiguous durable admission with its original idempotency key before canceling.
@@ -504,11 +539,13 @@ export function createDiscordConnection(options = {}) {
         }
         if (!item?.turnId) { unresolved++; continue; }
         const result = await context.agents.turns.cancel(item.turnId);
-        if (result?.cancellationRequested || TERMINAL.has(result?.turn?.status)) {
-          await replace({ ...item, status: 'interrupted', error: 'cancelled_by_command' }); count++;
-        }
+        const terminal = TERMINAL.has(result?.turn?.status);
+        if (terminal || result?.cancellationRequested) {
+          await replace({ ...item, status: 'interrupted', error: 'cancelled_by_command' });
+          if (terminal) finished++; else acknowledged++;
+        } else unconfirmed++;
       }
-      return `Cancellation requested for ${count} pending turn(s) in this channel session.${unresolved ? ` ${unresolved} submission(s) could not be resolved; retry /stop.` : ''} Already-completed side effects cannot be undone.`;
+      return `Already finished: ${finished}. Cancellation request acknowledged: ${acknowledged}. Cancellation not confirmed: ${unconfirmed}.${unresolved ? ` ${unresolved} submission(s) could not be resolved; retry /stop.` : ''} Already-completed side effects cannot be undone.`;
     }
     if (name === 'new') {
       if (!context.agents.sessions?.create) return 'Upgrade Core before using /new.';
@@ -529,11 +566,12 @@ export function createDiscordConnection(options = {}) {
         const result = await context.agents.sessions.model(input);
         return result?.selection ? `Model: ${result.selection.connectionId}:${result.selection.model}` : 'Model: agent default';
       }
-      const choice = (await modelChoices()).find(item => item.value === selection);
-      if (!choice) return 'Select an available model from autocomplete.';
+      const matches = (await modelChoices()).filter(item => item.value === selection);
+      const [choice] = matches;
+      if (!choice || matches.some(item => item.connectionId !== choice.connectionId || item.model !== choice.model)) return 'Select an available model from autocomplete.';
       if (!await active(gen)) return 'Connection changed; please try again.';
       await context.agents.sessions.setModel({ ...input, connectionId: choice.connectionId, model: choice.model });
-      return `Model set to ${choice.value}.`;
+      return `Model set to ${choice.label}.`;
     }
     return 'Unknown Switchboard command.';
   }
@@ -556,8 +594,8 @@ export function createDiscordConnection(options = {}) {
           const focused = event.data.options?.find(item => item.focused && item.name === 'selection');
           if (route?.sessionId && canChange(event) && focused && event.data.name === 'model') {
             const inventory = await Promise.race([modelChoices(), sleep(1200).then(() => [])]);
-            found = inventory.filter(item => item.value.toLowerCase().includes(String(focused.value || '').toLowerCase())).slice(0, 25)
-              .map(item => ({ name: bounded(item.value, 100), value: item.value }));
+            found = inventory.filter(item => item.label.toLowerCase().includes(String(focused.value || '').toLowerCase())).slice(0, 25)
+              .map(item => ({ name: bounded(item.label, 100), value: item.value }));
           }
           return found;
           })(), sleep(1400).then(() => [])]);

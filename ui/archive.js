@@ -105,6 +105,7 @@ export function mountArchive({ root, api, configureHeader, filters = {}, date = 
       const coverage = snapshot.coverage;
       results.append(el('p', 'archive-snapshot-note', `${coverage.truncated ? 'Older archive records removed by retention.' : 'Retained window; older history may be missing.'} · ${zone || 'UTC'}`));
     }
+    results.append(el('p', 'archive-snapshot-note archive-context-policy', 'Room context keeps up to 50 recent messages per room. Storage limits can shorten that window. Archive shows recorded work, not a room transcript; it can’t recover passive messages that have dropped out of context.'));
     if (snapshot.warning) { const gap = el('p', 'archive-error', 'Some history could not be saved. This archive may have gaps; counts include only retained records.'); gap.setAttribute('role', 'alert'); results.append(gap); }
     if (error) { const warning = el('p', 'archive-error', `${hasSnapshot ? 'Showing stale history. ' : 'History unavailable. '}Automatic retry pending: ${error}`); warning.setAttribute('role', 'alert'); results.append(warning); }
     const list = el('div', 'archive-session-list'); results.append(list);

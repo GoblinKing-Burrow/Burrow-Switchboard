@@ -476,3 +476,21 @@ test('a bare multi-bot summons freezes addressing and recipient identity byte-id
   await service.processMessage(update, BOTS[0]);
   assert.equal(f.submissions.length, 2);
 });
+
+test('Room context evicts the oldest passive message without changing recorded Archive work', async t => {
+  const f = fixture(); t.after(() => f.service.close());
+  await f.service.configure({ enabled: false, token: 'one', agentId: 'hatchet' });
+  await admit(f, 'default', BOTS[0]);
+  f.settings.set('deliveries', [{ id: 'in:900', direction: 'inbound', status: 'delivered', chatId: '-100', agentId: 'hatchet', at: '2026-10-23T12:00:00Z' }]);
+  const baseline = (await f.service.archiveState()).records;
+  assert.ok(baseline.some(row => row.recordId === 'in:900'));
+  const passive = id => f.service.processMessage(message(id, `passive ${id}`, { from: { id: 88, is_bot: true } }), BOTS[0], 'default');
+  const ids = () => f.settings.get('telegram-room-history')[0].messages.map(m => m.messageId);
+  for (let id = 1; id <= 50; id++) await passive(id);
+  assert.deepEqual(ids(), Array.from({ length: 50 }, (_, i) => i + 1));
+  assert.deepEqual((await f.service.archiveState()).records, baseline);
+  await passive(51);
+  assert.deepEqual(ids(), Array.from({ length: 50 }, (_, i) => i + 2));
+  assert.deepEqual((await f.service.archiveState()).records, baseline);
+  assert.equal(f.submissions.length, 0);
+});

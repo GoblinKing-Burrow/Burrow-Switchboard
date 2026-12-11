@@ -24,8 +24,12 @@ function fixture({ settings = store(), history = store() } = {}) {
       cancel: async id => { cancelled.push(id); return { cancellationRequested: true }; },
     }, sessions: { create: async input => { created.push(input); return { agentId: input.agentId, sessionId: `fresh-${created.length}` }; } } },
   };
-  const service = createDiscordConnection({ context, connectionId: 'one', discordHistorySettings: history, fetchImpl: async url => {
+  const service = createDiscordConnection({ context, connectionId: 'one', discordHistorySettings: history, fetchImpl: async (url, options) => {
     requests.push(url);
+    if (options.method === 'POST' && /\/channels\/\d+\/messages$/.test(url)) {
+      sent.push({ url, ...JSON.parse(options.body) });
+      return { ok: true, status: 200, json: async () => ({ id: '9000' }) };
+    }
     assert.match(url, /\/channels\/\d+$/); // Observation must not fetch guilds or discover new membership remotely.
     const id = url.split('/').at(-1);
     return { ok: true, status: 200, json: async () => ({ id, guild_id: GUILD, name: id === CHANNEL ? 'Council' : 'Thread', type: id === CHANNEL ? 0 : 11, ...(id === CHANNEL ? {} : { parent_id: CHANNEL }) }) };
@@ -355,4 +359,36 @@ test('broadcasts inherit server and thread access while pause and explicit overr
   await f.service.processMessage(broadcast('1104', { channel_id: '302', author: { id: '102', bot: true } }), BOT);
   assert.equal(f.submissions.length, 2);
   assert.equal((await f.service.publicState()).mappings.length, 2, 'paused server does not grant a new broadcast room');
+});
+
+test('inherited channel capacity preserves routes and pending admissions; only addressed eligible events get a notice', async t => {
+  const f = fixture(); t.after(() => f.service.close()); await authorize(f);
+  const routes = Array.from({ length: 249 }, (_, i) => ({ id: `route-${i}`, channelId: String(5000 + i), guildId: GUILD, agentId: 'hatchet', enabled: true }));
+  await f.settings.set('mappings', routes);
+  await f.service.processMessage(message('3000'), BOT);
+  const full = await f.settings.get('mappings');
+  assert.equal(full[0].channelId, CHANNEL); assert.deepEqual(full.slice(1), routes);
+  await f.service.processMessage(message('3001'), BOT);
+  assert.equal(f.submissions.length, 2);
+  const pending = [{ id: 'keep', channelId: '301' }]; await f.settings.set('pending-admissions', pending);
+  for (const patch of [{ content: 'ambient', mentions: [] }, { author: BOT }, { author: { ...USER, bot: true } }, { webhook_id: '999' }]) {
+    await f.service.processMessage(message('3002', { channel_id: '301', ...patch }), BOT);
+  }
+  assert.equal(f.sent.length, 0);
+  await f.service.processMessage(message('3003', { channel_id: '301' }), BOT);
+  assert.equal(f.sent.length, 1); assert.match(f.sent[0].url, /\/channels\/301\/messages$/);
+  assert.equal(f.sent[0].message_reference.message_id, '3003'); assert.equal(f.sent[0].content, "Switchboard can’t route this channel: the 250-mapping limit has been reached.");
+  const slash = (id, patch = {}) => f.service.processInteraction(interaction(id, { channel_id: '301', ...patch }), BOT, f.api);
+  await slash('3999', { channel_id: CHANNEL }); assert.match(f.edits.at(-1), /Pending deliveries:/);
+  await slash('4000'); assert.deepEqual(f.callbacks.at(-1), { type: 5, data: { flags: 64 } }); assert.equal(f.edits.at(-1), f.sent[0].content);
+  await slash('4001', { data: { name: 'new' }, member: { user: USER, permissions: '0' } }); assert.match(f.edits.at(-1), /permission is required/);
+  assert.deepEqual(f.created, []); assert.deepEqual(await f.settings.get('pending-admissions'), pending);
+  assert.deepEqual(await f.settings.get('mappings'), full); assert.equal(f.submissions.length, 2);
+  f.agents[0].enabled = false;
+  await slash('4002'); assert.match(f.edits.at(-1), /no approved/);
+  f.agents[0].enabled = true; await f.service.deleteServer(GUILD);
+  await slash('4003'); assert.match(f.edits.at(-1), /no approved/);
+  await f.service.processMessage(message('3004', { channel_id: '301' }), BOT);
+  assert.equal(f.sent.length, 1); assert.equal(f.submissions.length, 2);
+  assert.equal((await f.settings.get('pending-admissions'))[0].channelId, '301');
 });

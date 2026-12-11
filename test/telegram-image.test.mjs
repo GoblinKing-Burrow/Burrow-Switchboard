@@ -30,6 +30,7 @@ function fixture({ download, getFile, submit } = {}) {
       const peer = url.includes('/bottwo/');
       return json({ ...bots[Number(peer)], is_bot: true });
     }
+    if (url.endsWith("/sendMessage")) return json({ message_id: 98 });
     if (url.endsWith('/getFile')) return getFile ? getFile(url, init) : json({ file_path: 'photos/file_0.png', file_size: PNG.length });
     if (url.startsWith('https://api.telegram.org/file/')) return download ? download(url, init) : new Response(PNG, { status: 200, headers: { 'content-type': 'image/png' } });
     throw new Error(`unexpected ${url}`);
@@ -244,17 +245,42 @@ test('protected uncertain submissions survive a full delivery ledger and old wor
   f.secrets.set('telegram-bot-token', 'one');
   f.settings.set('mappings', [{ id: routeId(42), chatId: '42', topicId: null, chatType: 'direct', agentId: 'hatchet', enabled: true }]);
   const frozen = Array.from({ length: 199 }, (_, i) => ({ id: `in:${1000 + i}`, direction: 'inbound', status: 'submitting', submission: { idempotencyKey: `frozen-${i}`, attachments: [{ content: DATA }] } }));
-  f.settings.set('deliveries', [...frozen, { id: 'in:old', direction: 'inbound', status: 'processing', turnId: 'old' }]);
+  const saved = { id: 'in:old', direction: 'inbound', status: 'processing', turnId: 'old', chatId: '42', topicId: null, agentId: 'hatchet' };
+  f.settings.set('deliveries', [...frozen.slice(1), { id: 'safe', status: 'delivered' }, saved]);
   await f.service.processMessage(direct(5000), bots[0]);
-  let ledger = f.settings.get('deliveries');
-  assert.equal(ledger.length, 200); assert.equal(ledger.some(item => item.id === 'in:old'), false);
-  for (const entry of frozen) assert.deepEqual(ledger.find(item => item.id === entry.id), entry);
-  // Fill the sole replaceable slot with another unresolved submission.
-  ledger[0] = { id: 'in:new-frozen', status: 'submitting', submission: { attachments: [{ content: DATA }] } };
-  f.settings.set('deliveries', ledger);
+  const ledger = structuredClone(f.settings.get('deliveries'));
+  assert.equal(ledger.length, 200); assert.ok(!ledger.some(item => item.id === 'safe'));
+  assert.deepEqual(ledger.at(-1), saved);
+  for (const entry of frozen.slice(1)) assert.deepEqual(ledger.find(item => item.id === entry.id), entry);
   await assert.rejects(f.service.processMessage(direct(5001), bots[0]), /telegram_backlog_full/);
-  assert.equal(f.submissions.length, 1); assert.equal(f.settings.get('deliveries').length, 200);
-  assert.doesNotMatch(JSON.stringify(await f.service.publicState()), /data:image|submission/);
+  assert.deepEqual(f.settings.get('deliveries'), ledger); assert.equal(f.submissions.length, 1);
+  await f.service.close();
+  const fresh = createSwitchboardService({ context: f.context, fetchImpl: f.fetchImpl }); t.after(() => fresh.close());
+  const reads = [], sends = [];
+  f.context.agents.turns.read = async id => { reads.push(id); return { id, status: id === 'old' ? 'succeeded' : 'queued', result: { answerText: 'answer' } }; };
+  const api = { sendMessage: async input => sends.push(input.text) };
+  await assert.rejects(fresh.reconcile(api), /telegram_backlog_full/);
+  assert.deepEqual(reads, ['old']); assert.deepEqual(sends, []);
+  assert.equal(f.settings.get('deliveries').at(-1).status, 'succeeded');
+  f.settings.set('deliveries', f.settings.get('deliveries').filter(row => row.id !== frozen[1].id));
+  await fresh.reconcile(api);
+  assert.deepEqual(sends, ['answer']); assert.equal(f.submissions.length, 1);
+  assert.equal(f.settings.get('deliveries').find(row => row.id === saved.id).status, 'delivered');
+  assert.doesNotMatch(JSON.stringify(await fresh.publicState()), /data:image|submission/);
+});
+
+test('settings byte rejection before admission preserves accepted and uncertain rows', async t => {
+  const f = fixture(); t.after(() => f.service.close());
+  f.settings.set('mappings', [{ id: routeId(42), chatId: '42', topicId: null, chatType: 'direct', agentId: 'hatchet', enabled: true }]);
+  const ledger = [{ id: 'in:old', status: 'processing', turnId: 'saved' }, { id: 'in:uncertain', status: 'submitting', submission: { message: 'frozen' } }];
+  f.settings.set('deliveries', structuredClone(ledger));
+  const set = f.context.settings.set, budget = Buffer.byteLength(JSON.stringify(ledger));
+  f.context.settings.set = async (key, value) => {
+    if (key === 'deliveries' && Buffer.byteLength(JSON.stringify(value)) > budget) throw new Error('fixture_settings_byte_limit');
+    return set(key, value);
+  };
+  await assert.rejects(f.service.processMessage(direct(5002, { photo: undefined, text: 'hello' }), bots[0]), /fixture_settings_byte_limit/);
+  assert.deepEqual(f.settings.get('deliveries'), ledger); assert.equal(f.submissions.length, 0);
 });
 
 test('Core failure details cannot leak provider URLs or image bytes in delivery state', async t => {
@@ -594,4 +620,23 @@ test('revoking a mapping during uncertain in-flight submission prevents old byte
   await f.service.processMessage(update, bots[0]); await f.service.approve(mapping.id, {});
   await f.service.processMessage(update, bots[0]);
   assert.equal(f.submissions.length, 1); assert.equal(downloads(f).length, 1);
+});
+
+test('captioned video gets an approved-route notice instead of a caption-only turn; photos still receive replies', async t => {
+  const f = fixture(); t.after(() => f.service.close());
+  await f.service.configure({ enabled: false, token: 'one', agentId: 'hatchet' });
+  const caption = 'describe this', video = id => direct(id, { photo: undefined, video: { file_id: 'clip' }, caption });
+  const replies = () => f.calls.filter(c => c.url?.endsWith('/sendMessage')).map(c => JSON.parse(c.init.body).text);
+  await f.service.processMessage(video(1), bots[0]);
+  assert.deepEqual([replies().length, fileCalls(f).length, downloads(f).length, f.submissions.length], [0, 0, 0, 0]);
+  await admit(f, 'default', bots[0], direct(2));
+  await f.service.processMessage(video(3), bots[0]);
+  assert.deepEqual(replies(), ['Video isn’t supported here. Your caption wasn’t sent to the agent. Send it as a text message instead.']);
+  assert.deepEqual([fileCalls(f).length, downloads(f).length, f.submissions.length], [0, 0, 0]);
+  await f.service.processMessage(direct(4, { caption }), bots[0]);
+  assert.equal(f.submissions.length, 1); assert.equal(f.submissions[0].displayMessage, caption);
+  assert.equal(f.submissions[0].attachments[0].content, DATA);
+  f.context.agents.turns.read = async id => ({ id, status: 'succeeded', result: { answerText: 'Photo received.' } });
+  await f.service.reconcile(createTelegramApi({ token: 'one', fetchImpl: f.fetchImpl }));
+  assert.equal(replies().length, 2); assert.equal(replies()[1], 'Photo received.');
 });

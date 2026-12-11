@@ -619,3 +619,32 @@ test('aggregate shutdown cancels an in-flight bot identity check before draining
   assert.equal(signal.aborted, true);
   assert.equal(f.secrets.size, 0);
 });
+
+for (const [count, existing] of [[249, false], [250, false], [250, true]]) {
+  test(`Telegram approval with ${count} mappings and ${existing ? 'existing' : 'new'} route`, async t => {
+    const f = fixture();
+    const cleanup = await activate(f.context, { fetchImpl: f.fetchImpl }); t.after(cleanup);
+    const route = i => ({ id: telegramRouteId(String(i)), chatId: String(i), chatTitle: `Chat ${i}`, chatType: 'direct', topicId: null });
+    const originals = Array.from({ length: count }, (_, i) => ({ ...route(i), enabled: false, agentId: 'hatchet' }));
+    const candidate = route(existing ? 125 : count);
+    f.settings.set('mappings', structuredClone(originals));
+    f.settings.set('pending-admissions', [candidate]);
+    const result = await f.routes.get('POST /pending/:id/approve')(request({ agentId: 'hatchet' }, { id: candidate.id }));
+    const stored = f.settings.get('mappings');
+    if (!existing && count === 250) {
+      assert.equal(result.status, 409);
+      assert.equal(result.body.error, 'Telegram mapping limit reached (250). Remove an existing mapping before approving a new one.');
+      assert.deepEqual(stored, originals);
+      assert.deepEqual(f.settings.get('pending-admissions'), [candidate]);
+    } else {
+      assert.equal(result.status, 200);
+      const index = existing ? 125 : 0;
+      assert.equal(stored.length, 250);
+      assert.equal(stored[index].id, candidate.id);
+      assert.equal(stored[index].agentId, 'hatchet');
+      assert.equal(stored[index].enabled, true);
+      assert.deepEqual(stored.filter((_, i) => i !== index), originals.filter(row => row.id !== candidate.id));
+      assert.deepEqual(f.settings.get('pending-admissions'), []);
+    }
+  });
+}

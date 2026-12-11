@@ -285,10 +285,10 @@ export function createTelegramConnection({ context, connectionId = 'default', fe
     const index = list.findIndex(entry => entry.id === item.id);
     if (index >= 0) list[index] = { ...list[index], ...item, updatedAt: nowIso(clock) };
     else {
-      // An uncertain submission is the only copy of its exact Core input. Never
-      // evict it before acceptance or explicit interruption, including its bytes.
+      // Keep frozen input, accepted turns awaiting delivery, and ambiguous sends.
       if (list.length >= MAX_DELIVERIES) {
-        const removable = list.findLastIndex(entry => !entry.submission);
+        const removable = list.findLastIndex(entry => !entry.submission && ['delivered', 'failed', 'interrupted'].includes(entry.status) &&
+          !(entry.direction === 'outbound' && list.some(peer => peer.direction === 'inbound' && peer.turnId === entry.turnId && !['delivered', 'failed', 'interrupted'].includes(peer.status))));
         if (removable < 0) throw new Error('telegram_backlog_full');
         list.splice(removable, 1);
       }
@@ -372,11 +372,13 @@ export function createTelegramConnection({ context, connectionId = 'default', fe
     const hasImage = Boolean((Array.isArray(message?.photo) && message.photo.length) || message?.document);
     const hasText = typeof message?.text === 'string' && Boolean(message.text.trim());
     // Do not promote captions of unsupported video/audio/other media to text turns.
-    if (!message?.chat?.id || (!hasText && !hasImage)) return;
+    const captionedVideo = Boolean(message?.video && typeof message.caption === 'string' && message.caption.trim());
+    if (!message?.chat?.id || (!hasText && !hasImage && !captionedVideo)) return;
     const topicId = message.message_thread_id ?? null;
     const approved = await mappings();
     const mapping = resolveMapping(approved, message.chat.id, topicId);
-    const command = telegramCommand(message);
+    if (captionedVideo && (!mapping?.agentId || mapping.enabled === false || !message.from?.id || message.from.is_bot || message.sender_chat)) return;
+    const command = captionedVideo ? null : telegramCommand(message);
     if (command) {
       if (message.from?.id == null || message.from.is_bot || message.sender_chat || !commandTargetsBot(command, message, bot)) return;
       if (!mapping) { await notePending(message); return; }
@@ -389,10 +391,18 @@ export function createTelegramConnection({ context, connectionId = 'default', fe
     }
     if (!mapping || mapping.enabled === false || !mapping.agentId) { await notePending(message); return; }
     if (mapping.historyAfter != null && message.message_id <= mapping.historyAfter) return;
-    if (isRoom(mapping)) await roomHistory.record(mapping, message, telegramSpeaker(message.sender_chat || message.from), { connectionId });
+    if (!captionedVideo && isRoom(mapping)) await roomHistory.record(mapping, message, telegramSpeaker(message.sender_chat || message.from), { connectionId });
     if (mapping.chatType !== 'direct') {
       const targets = botTargets(message, [bot, ...await telegramBots()]);
       if (targets.size && !targets.has(String(bot.id))) return;
+    }
+    if (captionedVideo) {
+      signal.throwIfAborted();
+      api ??= createTelegramApi({ token: await context.secrets.get('telegram-bot-token'), fetchImpl });
+      await api.sendMessage({ chatId: mapping.chatId, topicId, replyToMessageId: message.message_id,
+        text: 'Video isn’t supported here. Your caption wasn’t sent to the agent. Send it as a text message instead.',
+        signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]) });
+      return;
     }
     const existing = (await deliveries()).find(item => item.id === `in:${update.update_id}`);
     if (existing?.turnId || (existing?.status === 'interrupted' && !existing.submission) || (existing?.status === 'failed' && !existing.submission && (String(existing.error || '').startsWith('telegram_image_') || TERMINAL_CORE_FAILURES.has(existing.error)))) return;
@@ -685,8 +695,11 @@ export function createTelegramConnection({ context, connectionId = 'default', fe
     const approved = await mappings();
     const mapping = { id: request.id, chatId: request.chatId, topicId: request.topicId ?? null, chatTitle: request.chatTitle, chatType: request.chatType, agentId, inheritedAgent: value.agentId === undefined, enabled: true, approvedAt: nowIso(clock) };
     const index = approved.findIndex(item => item.id === mapping.id);
+    if (index < 0 && approved.length >= MAX_MAPPINGS) {
+      throw Object.assign(new Error(`Telegram mapping limit reached (${MAX_MAPPINGS}). Remove an existing mapping before approving a new one.`), { statusCode: 409 });
+    }
     if (index >= 0) approved[index] = mapping; else approved.unshift(mapping);
-    await write('mappings', approved.slice(0, MAX_MAPPINGS));
+    await write('mappings', approved);
     await write('pending-admissions', requests.filter(item => item.id !== id));
     return publicState();
   }

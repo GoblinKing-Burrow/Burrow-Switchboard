@@ -613,12 +613,27 @@ test('token clear aborts an in-flight send and prevents all later chunks and sta
   await f.service.close();
 });
 
-test('durable backlog never evicts uncertain submissions to accept more input', async () => {
-  const f = fixture(); await admit(f);
-  await f.settings.set('deliveries', Array.from({ length: 200 }, (_, n) => ({ id: `in:old-${n}`, direction: 'inbound', status: 'submitting', submission: { message: `frozen-${n}` } })));
-  await assert.rejects(f.service.processMessage(message('523456789012345679', { content: `<@${BOT.id}> new`, mentions: [BOT] }), BOT), /discord_backlog_full/);
-  assert.equal(f.submissions.length, 0); const saved = await f.settings.get('deliveries'); assert.equal(saved.length, 200); assert.equal(saved[0].submission.message, 'frozen-0');
-  await f.service.close();
+test('full inbound ledger gives best-effort feedback per addressed Gateway event only', async t => {
+  const notices = []; let failNotice = false;
+  const f = fixture({ fetchImpl: async (url, init) => {
+    if (!url.endsWith('/messages')) return response({ id: CHANNEL, guild_id: GUILD, type: 0 });
+    notices.push(JSON.parse(init.body)); return failNotice ? response({ retry_after: 0 }, 429) : response({ id: '999' });
+  } }); t.after(() => f.service.close()); const route = await admit(f);
+  const rows = Array.from({ length: 200 }, (_, n) => ({ id: `in:old-${n}`, direction: 'inbound', status: 'submitting', submission: { message: `frozen-${n}` } }));
+  await f.settings.set('deliveries', rows);
+  const event = { t: 'MESSAGE_CREATE', d: message('523456789012345679', { content: `<@${BOT.id}> new`, mentions: [BOT] }) };
+  await f.service.processMessage(message(), BOT);
+  await f.service.updateMapping(route.id, { agentId: 'hatchet', enabled: false }); await f.service.processMessage(event, BOT);
+  assert.equal(notices.length, 0); await f.service.updateMapping(route.id, { agentId: 'hatchet', enabled: true });
+  for (let i = 0; i < 3; i++) { failNotice = i === 2; await f.service.processMessage(event, BOT); }
+  assert.deepEqual(notices.map(n => [n.content, n.message_reference.message_id]), Array(3).fill(['Switchboard is at capacity. This message wasn’t submitted.', event.d.id]));
+  assert.deepEqual(await f.settings.get('deliveries'), rows); assert.equal(f.submissions.length, 0);
+  await f.settings.set('deliveries', []); await f.service.processMessage(event, BOT);
+  assert.equal(f.submissions.length, 1); assert.equal(notices.length, 3);
+  const [accepted] = await f.settings.get('deliveries'); await f.settings.set('deliveries', [accepted, ...rows.slice(1)]);
+  f.setTurn({ status: 'succeeded', result: { answerText: 'done' } });
+  await assert.rejects(f.service.reconcile(f.api), /discord_backlog_full/);
+  assert.equal(notices.length, 3); assert.equal(f.sent.length, 0); assert.equal(f.submissions.length, 1);
 });
 
 test('outbound REST content preserves boundary whitespace exactly and configure requires a bot identity', async () => {
@@ -741,7 +756,7 @@ test('stop cancels only owned channel session pending deliveries, including ambi
   await f.settings.set('deliveries', [...items, { ...items[0], id: 'foreign', turnId: 'foreign', submission: { ...items[0].submission, sessionId: 'other' } }]);
   f.context.agents.turns.cancel = async id => { canceled.push(id); return { turn: { id, status: 'running' }, cancellationRequested: true }; };
   await f.service.processInteraction(interaction('623456789012345680', 'stop'), BOT, api);
-  assert.deepEqual(canceled, ['turn-1']); assert.match(api.edits.at(-1), /Cancellation requested for 1/);
+  assert.deepEqual(canceled, ['turn-1']); assert.match(api.edits.at(-1), /Cancellation request acknowledged: 1/);
   assert.equal((await f.settings.get('deliveries')).find(item => item.id === 'foreign').status, 'processing');
   await f.service.close();
 });
@@ -758,7 +773,7 @@ test('stop resolves ambiguous admission with the frozen key and reports unresolv
   f.context.agents.turns.submit = async input => { assert.deepEqual(input, original); return { turn: { id: 'accepted-original' } }; };
   await f.service.processInteraction(interaction('623456789012345681', 'stop'), BOT, api);
   assert.deepEqual(canceled, ['accepted-original']);
-  assert.match(api.edits.at(-1), /Cancellation requested for 1/);
+  assert.match(api.edits.at(-1), /Cancellation request acknowledged: 1/);
   assert.equal((await f.settings.get('deliveries'))[0].status, 'interrupted');
   await f.service.close();
 });
@@ -1065,3 +1080,54 @@ test('broadcasts respect enabled/admitted routes, webhook exclusion and private 
   await f.service.processMessage({ ...dm, id: '7002', content: '@here', mention_everyone: false }, BOT);
   assert.equal(f.submissions.length, 2, 'ordinary human DM behavior is unchanged');
 });
+
+test('model selection preserves long identities and rejects stale, unauthorized or ambiguous values', async t => {
+  const f = fixture(); t.after(() => f.service.close()); await admit(f); sessionApi(f);
+  const api = interactionApi(); let id = 623456789012345679n;
+  const send = (name, patch) => f.service.processInteraction(interaction(String(id++), name, patch), BOT, api);
+  await send('new');
+  const short = { connectionId: 'a', model: 'x'.repeat(98) };
+  const long = { connectionId: 'a', model: short.model + 'y' }, other = { ...long, connectionId: 'b' };
+  let inventory = [short, long, other]; const writes = [];
+  f.context.models.list = async () => inventory;
+  f.context.agents.sessions.setModel = async ({ connectionId, model }) => writes.push({ connectionId, model });
+  const data = (value, focused = false) => ({ name: 'model', options: [{ name: 'selection', value, focused }] });
+  await send('model', { type: 4, data: data('x', true) });
+  const values = api.callbacks.at(-1).body.data.choices.map(item => item.value);
+  assert.equal(values.length, 3); assert.equal(values[0], `a:${short.model}`);
+  assert.match(values[1], /^m1:[A-Za-z0-9_-]{43}$/); assert.notEqual(values[1], values[2]);
+  for (const value of values) await send('model', { data: data(value) });
+  assert.deepEqual(writes, [short, long, other]);
+  inventory = [other];
+  await send('model', { data: data(values[1]) }); assert.match(api.edits.at(-1), /Select an available model/);
+  inventory = [long];
+  await send('model', { data: data(values[1]), member: { user: USER, permissions: '0' } });
+  await send('model', { data: data('m1:invalid') }); assert.match(api.edits.at(-1), /Select an available model/);
+  inventory.push({ connectionId: 'm1', model: values[1].slice(3) });
+  await send('model', { data: data(values[1]) }); assert.match(api.edits.at(-1), /Select an available model/);
+  assert.deepEqual(writes, [short, long, other]);
+});
+
+for (const outcomes of [['finished'], ['acknowledged'], ['unconfirmed'], ['finished', 'acknowledged', 'unconfirmed']]) {
+  test(`stop reports ${outcomes.join(' + ')} without resubmitting saved turns`, async t => {
+    const f = fixture({ clock: () => 1700000000000 }), api = interactionApi(); t.after(() => f.service.close()); await admit(f);
+    await f.service.processMessage(message('523456789012345679', { content: `<@${BOT.id}> pending`, mentions: [BOT] }), BOT);
+    const [seed] = await f.settings.get('deliveries');
+    const rows = outcomes.map(outcome => ({ ...seed, id: outcome, turnId: outcome }));
+    await f.settings.set('deliveries', rows);
+    const canceled = [], writes = [], set = f.settings.set, submissions = f.submissions.length;
+    f.settings.set = async (key, value) => { writes.push(key); return set(key, value); };
+    f.context.agents.turns.cancel = async id => {
+      canceled.push(id);
+      return { cancellationRequested: id !== 'unconfirmed', turn: { status: id === 'finished' ? 'succeeded' : 'running' } };
+    };
+    await f.service.processInteraction(interaction('623456789012345680', 'stop', { member: { user: USER, permissions: '0' } }), BOT, api);
+    assert.equal(api.edits.at(-1), 'Manage Server or Administrator permission is required.');
+    assert.deepEqual(canceled, []); assert.ok(!writes.includes('deliveries'));
+    await f.service.processInteraction(interaction('623456789012345681', 'stop'), BOT, api);
+    assert.equal(api.edits.at(-1), `Already finished: ${Number(outcomes.includes('finished'))}. Cancellation request acknowledged: ${Number(outcomes.includes('acknowledged'))}. Cancellation not confirmed: ${Number(outcomes.includes('unconfirmed'))}. Already-completed side effects cannot be undone.`);
+    assert.deepEqual(canceled, outcomes); assert.equal(f.submissions.length, submissions);
+    const saved = await f.settings.get('deliveries');
+    for (const row of rows) assert.deepEqual(saved.find(x => x.id === row.id), row.id === 'unconfirmed' ? row : { ...row, status: 'interrupted', error: 'cancelled_by_command' });
+  });
+}

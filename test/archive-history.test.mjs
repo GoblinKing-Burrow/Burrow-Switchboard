@@ -509,3 +509,48 @@ test('fresh module after process loss cannot infer equal-time failed-write order
   const recovered = await freshArchive({ settings: f.settings }).snapshot([{ connection, deliveries: [event('in:lost-order')] }]);
   assert.equal(recovered.records[0].status, 'succeeded', 'snapshots must not fabricate ordering evidence after process loss');
 });
+
+test('archive reads every buffer in ordered whole batches and never publishes a partial snapshot', async () => {
+  const sources = Array.from({ length: 17 }, (_, i) => ({
+    connection: { id: `bot-${i}`, name: `Bot ${i}`, transport: i % 2 ? 'discord' : 'telegram' },
+    deliveries: Array.from({ length: 4 }, (_, j) => event(`in:${i}-${j}`)),
+  }));
+  const keys = sources.map(({ connection }) => `connection-${connection.id}-deliveries`);
+  const seed = { connections: sources.map(s => s.connection), 'archive-history-gap': true,
+    ...Object.fromEntries(keys.map((key, i) => [key, sources[i].deliveries])) };
+  const expected = await createArchive({ settings: fixture().settings, clock: () => Date.parse(AT) }).snapshot(sources);
+  const f = fixture(seed), service = createSwitchboardService(options(f));
+  const gates = keys.map(deferred), seen = [], get = f.settings.get;
+  let active = 0, peak = 0;
+  f.settings.get = async (key, fallback) => {
+    const i = keys.indexOf(key);
+    if (i >= 0) {
+      seen.push(key); peak = Math.max(peak, ++active);
+      await gates[i].promise; active--;
+    }
+    return get(key, fallback);
+  };
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  const reading = service.archiveState(); await tick();
+  assert.deepEqual(seen, keys.slice(0, 8));
+  for (let i = 7; i > 0; i--) gates[i].resolve();
+  await tick(); assert.equal(active, 1); assert.equal(seen.length, 8);
+  gates[0].resolve(); await tick(); assert.deepEqual(seen, keys.slice(0, 16));
+  for (let i = 15; i >= 8; i--) gates[i].resolve();
+  await tick(); gates[16].resolve();
+  const result = await reading;
+  assert.deepEqual(seen, keys); assert.equal(peak, 8); assert.equal(result.records.length, 68);
+  assert.deepEqual(result, { ...expected, warning: 'archive_capture_failed' });
+  await service.close();
+
+  const bad = fixture(seed), failedService = createSwitchboardService(options(bad));
+  const read = bad.settings.get, writes = [], write = bad.settings.set;
+  bad.settings.get = async (key, fallback) => {
+    if (key === keys[9]) throw new Error('buffer_unreadable');
+    return read(key, fallback);
+  };
+  bad.settings.set = (...args) => { writes.push(args[0]); return write(...args); };
+  await assert.rejects(failedService.archiveState(), /buffer_unreadable/);
+  assert.deepEqual(writes, []); assert.equal(bad.data.has(ARCHIVE_KEY), false);
+  await failedService.close();
+});
