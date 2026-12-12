@@ -141,10 +141,18 @@ test('historical records outlive the unchanged 200-record replay buffer', async 
   const routeId = createHash('sha256').update('telegram:42:root').digest('hex').slice(0, 24);
   const f = fixture({ connections: [connection], mappings: [{ id: routeId, chatId: '42', topicId: null, chatType: 'direct', agentId: 'agent', enabled: true }] });
   const service = createSwitchboardService(options(f));
-  for (let id = 1; id <= 210; id++) await service.processMessage({ update_id: id, message: { message_id: id, chat: { id: 42, type: 'private' }, from: { id: 9, first_name: 'Human' }, text: 'controlled test input' } }, { id: '10', username: 'test_bot' });
+  // Accepted work holds its slot until the reply is delivered, so each admitted
+  // turn is reconciled before the next: the buffer recycles only finished rows.
+  for (let id = 1; id <= 210; id++) {
+    await service.processMessage({ update_id: id, message: { message_id: id, chat: { id: 42, type: 'private' }, from: { id: 9, first_name: 'Human' }, text: 'controlled test input' } }, { id: '10', username: 'test_bot' });
+    await service.reconcile({ sendMessage: async () => ({ message_id: id }) });
+  }
   assert.equal(f.data.get('deliveries').length, 200);
+  assert.deepEqual([...new Set(f.data.get('deliveries').map(row => row.status))], ['delivered']);
   const history = await service.archiveState();
-  assert.equal(history.records.length, 210); assert.ok(history.records.some(row => row.recordId === 'in:1'));
+  assert.equal(history.records.filter(row => row.direction === 'inbound').length, 210);
+  assert.ok(history.records.some(row => row.recordId === 'in:1'));
+  assert.ok(history.records.some(row => row.recordId === 'out:turn' && row.status === 'delivered'));
   await service.close();
 });
 

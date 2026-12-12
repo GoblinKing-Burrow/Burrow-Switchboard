@@ -345,7 +345,7 @@ test('a Core-unavailable text delivery can be replayed after capability recovery
   assert.equal(f.submissions.length, 1); assert.equal(f.submissions[0].displayMessage, 'hello');
 });
 
-test('old Core image validation failure advances polling to later text without redownload or duplicate turns', { timeout: 4000 }, async t => {
+test('generic Core image-input validation failure advances polling to later text without redownload or duplicate turns', { timeout: 4000 }, async t => {
   const f = fixture({ submit: async input => {
     if (input.attachments) throw new Error('mod_capability_input_invalid');
     return { turn: { id: 'text-accepted', status: 'queued' } };
@@ -384,7 +384,7 @@ test('old Core image validation failure advances polling to later text without r
   const state = await connection.publicState();
   assert.equal(state.coreAgentTurns.available, true);
   assert.equal(state.deliveries.find(item => item.id === 'in:50').status, 'failed');
-  assert.equal(state.deliveries.find(item => item.id === 'in:50').error, 'core_image_attachments_unavailable');
+  assert.equal(state.deliveries.find(item => item.id === 'in:50').error, 'core_turn_input_invalid');
   assert.equal(state.deliveries.find(item => item.id === 'in:51').turnId, 'text-accepted');
   assert.equal(f.settings.get('transport-state').offset, 52);
   assert.equal(f.settings.get('deliveries').find(item => item.id === 'in:50').submission, null);
@@ -395,7 +395,7 @@ test('old Core image validation failure advances polling to later text without r
 
 test('only exact deterministic Core pre-admission errors become sanitized terminal failures', async t => {
   const cases = [
-    ['mod_capability_input_invalid', true, 'core_image_attachments_unavailable'],
+    ['mod_capability_input_invalid', true, 'core_turn_input_invalid'],
     ['mod_capability_input_invalid', false, 'core_turn_input_invalid'],
     ['image_attachment_too_large', true, 'core_image_attachment_too_large'],
     ['agent_not_found', true, 'core_agent_not_found'],
@@ -639,4 +639,23 @@ test('captioned video gets an approved-route notice instead of a caption-only tu
   f.context.agents.turns.read = async id => ({ id, status: 'succeeded', result: { answerText: 'Photo received.' } });
   await f.service.reconcile(createTelegramApi({ token: 'one', fetchImpl: f.fetchImpl }));
   assert.equal(replies().length, 2); assert.equal(replies()[1], 'Photo received.');
+});
+
+test('Telegram actual handler preserves text/caption and answer whitespace with routing intact', async t => {
+  const f = fixture(); t.after(() => f.service.close());
+  const peer = await configure(f);
+  await admit(f, 'default', bots[0]); await admit(f, peer, bots[1]);
+  const caption = '  \t@smatchet_bot indented 😀\n  tail  \n';
+  const update = image(701, { caption, caption_entities: [mention(caption, '@smatchet_bot')] });
+  for (const [id, bot] of [['default', bots[0]], [peer, bots[1]]]) await f.service.processMessage(update, bot, id);
+  assert.equal(f.submissions.length, 1); assert.equal(f.submissions[0].agentId, 'smatchet');
+  assert.equal(f.submissions[0].displayMessage, caption); assert.ok(f.submissions[0].message.endsWith(caption));
+  const text = '  \tplain text\n  tail  \n';
+  await f.service.processMessage(image(702, { photo: undefined, text }), bots[0]);
+  assert.equal(f.submissions[1].displayMessage, text); assert.ok(f.submissions[1].message.endsWith(text));
+  f.context.agents.turns.read = async id => ({ id, status: 'succeeded', result: { answerText: text } });
+  const sent = [];
+  const api = { sendMessage: async input => { sent.push(input); return { message_id: 800 }; } };
+  await f.service.reconcile(api); await f.service.reconcile(api, peer);
+  assert.equal(sent.length, 2); assert.ok(sent.every(item => item.text === text));
 });

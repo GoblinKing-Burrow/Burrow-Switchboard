@@ -333,7 +333,7 @@ test('fatal Gateway auth/configuration close codes do not automatically retry', 
   for (const code of [4004, 4010, 4011, 4012, 4013]) await t.test(String(code), async t => {
     const f = await gatewayFixture(); t.after(() => f.service.close());
     f.ws.emit('open'); f.ws.packet({ op: 10, d: { heartbeat_interval: 100 } }); f.ws.emit('close', { code });
-    await until(async () => (await f.service.publicState()).transport.error === 'discord_gateway_auth_failed');
+    await until(async () => (await f.service.publicState()).transport.error === (code === 4011 ? 'discord_gateway_sharding_required' : 'discord_gateway_auth_failed'));
     assert.equal((await f.service.publicState()).transport.gateway, 'stopped');
     assert.equal(f.time.handles.filter(item => !item.cleared).length, 0);
   });
@@ -749,7 +749,7 @@ test('new persists owned binding, preserves old history but filters pre-boundary
   await f.service.close();
 });
 
-test('stop cancels only owned channel session pending deliveries, including ambiguous admission resolution', async () => {
+test('stop cancels only owned channel session pending deliveries', async () => {
   const f = fixture(); await admit(f); const api = interactionApi(), canceled = [];
   await f.service.processMessage(message('523456789012345679', { content: `<@${BOT.id}> pending`, mentions: [BOT] }), BOT);
   const items = await f.settings.get('deliveries');
@@ -761,16 +761,21 @@ test('stop cancels only owned channel session pending deliveries, including ambi
   await f.service.close();
 });
 
-test('stop resolves ambiguous admission with the frozen key and reports unresolved submissions honestly', async () => {
+test('stop never submits a receipt-less admission; only reconcile resolves it with the frozen key', async () => {
   const f = fixture(); await admit(f); const api = interactionApi(), canceled = [];
   f.context.agents.turns.submit = async () => { throw new Error('ambiguous'); };
   await f.service.processMessage(message('523456789012345680', { content: `<@${BOT.id}> wait`, mentions: [BOT] }), BOT);
-  const original = (await f.settings.get('deliveries'))[0].submission;
+  const admitted = await f.settings.get('deliveries');
+  const original = admitted[0].submission;
   f.context.agents.turns.cancel = async id => { canceled.push(id); return { cancellationRequested: true, turn: { status: 'running' } }; };
+  f.context.agents.turns.submit = async () => assert.fail('/stop must not submit frozen input to cancel it');
   await f.service.processInteraction(interaction('623456789012345680', 'stop'), BOT, api);
-  assert.match(api.edits.at(-1), /1 submission\(s\) could not be resolved/);
+  assert.equal(api.edits.at(-1), 'Already finished: 0. Cancellation request acknowledged: 0. Cancellation not confirmed: 0. 1 submission(s) could not be resolved and were not resubmitted; retry /stop. Already-completed side effects cannot be undone.');
   assert.deepEqual(canceled, []);
+  assert.deepEqual(await f.settings.get('deliveries'), admitted, '/stop leaves the frozen input and its idempotency key untouched');
+  // The independent drain owns replay; after it resolves, /stop can cancel.
   f.context.agents.turns.submit = async input => { assert.deepEqual(input, original); return { turn: { id: 'accepted-original' } }; };
+  await f.service.reconcile(f.api);
   await f.service.processInteraction(interaction('623456789012345681', 'stop'), BOT, api);
   assert.deepEqual(canceled, ['accepted-original']);
   assert.match(api.edits.at(-1), /Cancellation request acknowledged: 1/);
@@ -1125,9 +1130,130 @@ for (const outcomes of [['finished'], ['acknowledged'], ['unconfirmed'], ['finis
     assert.equal(api.edits.at(-1), 'Manage Server or Administrator permission is required.');
     assert.deepEqual(canceled, []); assert.ok(!writes.includes('deliveries'));
     await f.service.processInteraction(interaction('623456789012345681', 'stop'), BOT, api);
-    assert.equal(api.edits.at(-1), `Already finished: ${Number(outcomes.includes('finished'))}. Cancellation request acknowledged: ${Number(outcomes.includes('acknowledged'))}. Cancellation not confirmed: ${Number(outcomes.includes('unconfirmed'))}. Already-completed side effects cannot be undone.`);
+    const finished = Number(outcomes.includes('finished'));
+    assert.equal(api.edits.at(-1), `Already finished: ${finished}${finished ? ' (unsent replies suppressed)' : ''}. Cancellation request acknowledged: ${Number(outcomes.includes('acknowledged'))}. Cancellation not confirmed: ${Number(outcomes.includes('unconfirmed'))}. Already-completed side effects cannot be undone.`);
     assert.deepEqual(canceled, outcomes); assert.equal(f.submissions.length, submissions);
     const saved = await f.settings.get('deliveries');
     for (const row of rows) assert.deepEqual(saved.find(x => x.id === row.id), row.id === 'unconfirmed' ? row : { ...row, status: 'interrupted', error: 'cancelled_by_command' });
   });
 }
+
+test('interaction edits preserve complete output at 2000/2001 units and Unicode boundaries in a private attachment', async () => {
+  const calls = [];
+  const api = createDiscordApi({ token: 'bot-secret', fetchImpl: async (url, init) => { calls.push({ url, init }); return response({}); } });
+  for (const content of ['x'.repeat(2000), 'x'.repeat(2000) + 'Z', 'x'.repeat(1999) + '😀@everyone\nTAIL']) {
+    await api.interactionEdit(interaction(), content);
+    const { url, init } = calls.at(-1);
+    assert.ok(url.endsWith('/messages/@original')); assert.equal(init.method, 'PATCH');
+    assert.equal(init.headers.Authorization, undefined);
+    const multipart = content.length > 2000;
+    assert.equal(init.body instanceof FormData, multipart);
+    const payload = JSON.parse(multipart ? init.body.get('payload_json') : init.body);
+    assert.deepEqual(payload.allowed_mentions, { parse: [], replied_user: false });
+    assert.ok(payload.content.length <= 2000);
+    if (multipart) {
+      assert.equal(init.headers['content-type'], undefined);
+      const file = init.body.get('files[0]');
+      assert.equal(file.name, 'switchboard-command.txt');
+      assert.deepEqual(Buffer.from(await file.arrayBuffer()), Buffer.from(content, 'utf8'));
+      assert.deepEqual(payload.attachments, [{ id: 0, filename: file.name }]);
+    } else assert.equal(payload.content, content);
+  }
+});
+
+test('actual status handler returns all 200 turn states through the real REST adapter without truncation', async t => {
+  const f = fixture(); t.after(() => f.service.close()); await admit(f);
+  await f.service.processMessage(message('6000', { content: `<@${BOT.id}> pending`, mentions: [BOT] }), BOT);
+  const [seed] = await f.settings.get('deliveries');
+  await f.settings.set('deliveries', Array.from({ length: 200 }, (_, i) => ({ ...seed, id: `in:${i}`, turnId: `turn-${i}` })));
+  f.context.agents.turns.read = async () => ({ status: 'interrupted' });
+  const calls = [];
+  const api = createDiscordApi({ token: 'bot-secret', fetchImpl: async (url, init) => { calls.push({ url, init }); return response({}); } });
+  const event = interaction();
+  await f.service.processInteraction(event, BOT, api);
+  assert.equal(calls.length, 2);
+  assert.deepEqual(JSON.parse(calls[0].init.body), { type: 5, data: { flags: 64 } });
+  const body = calls[1].init.body;
+  assert.ok(body instanceof FormData);
+  const output = await body.get('files[0]').text();
+  assert.equal(output, `Agent: hatchet\nSession: discord:one:${CHANNEL}\nPending deliveries: 200\nTurn states: ${Array(200).fill('interrupted').join(', ')}`);
+  await f.service.processInteraction(event, BOT, api);
+  assert.equal(calls.length, 2, 'same command is not sent twice');
+});
+
+for (const mode of ['direct', 'human guild', 'peer guild']) {
+  test(`ingress admits exactly 8000 units and explicitly rejects 8001 without partial caption/image admission: ${mode}`, async t => {
+    const notices = [];
+    const f = fixture({ fetchImpl: async (url, init) => {
+      assert.ok(url.endsWith(`/channels/${CHANNEL}/messages`), 'no image download or unexpected REST request');
+      notices.push(JSON.parse(init.body)); return response({ id: '999' });
+    } });
+    t.after(() => f.service.close());
+    const dm = mode === 'direct';
+    const first = message('6000', { ...(dm ? { guild_id: undefined, channel: { type: 1 } } : { channel: { id: CHANNEL, guild_id: GUILD, type: 0 } }) });
+    await admit(f, first);
+    const prefix = dm ? '' : `<@${BOT.id}> `;
+    const accepted = mode === 'peer guild' ? prefix + 'x'.repeat(8000 - prefix.length - 2) + '😀' : 'x'.repeat(7998) + '😀';
+    const event = (id, content, patch = {}) => message(id, { ...(dm ? { guild_id: undefined } : {}), author: mode === 'peer guild' ? OTHER : USER,
+      mentions: dm ? [] : [BOT], content: mode === 'human guild' ? prefix + content : content, ...patch });
+    await f.service.processMessage(event('6001', accepted), BOT);
+    assert.equal(f.submissions.length, 1);
+    assert.equal(f.submissions[0].displayMessage, accepted);
+    assert.ok(f.submissions[0].message.endsWith(accepted));
+    const rejected = event('6002', accepted + 'Z', { attachments: [{ id: '55', url: 'https://cdn.discordapp.com/attachments/1/55/private.png', content_type: 'image/png', size: 8 }] });
+    await f.service.processMessage(rejected, BOT);
+    await f.service.processMessage(rejected, BOT);
+    assert.equal(f.submissions.length, 1); assert.equal(notices.length, 1);
+    assert.match(notices[0].content, /8,000 UTF-16-unit.*Nothing was submitted/);
+    const row = (await f.settings.get('deliveries')).find(item => item.id === 'in:6002');
+    assert.equal(row.status, 'failed'); assert.equal(row.error, 'discord_message_too_large');
+    assert.equal(row.submission, undefined);
+    assert.doesNotMatch(JSON.stringify(await f.service.publicState()), /private\.png|x{100}|submission/);
+  });
+}
+
+test('oversized ingress notices still respect routing and survive advisory failure without retrying input', async t => {
+  const calls = [];
+  const f = fixture({ fetchImpl: async (url, init) => { calls.push({ url, init }); throw new Error('synthetic unavailable transport'); } });
+  t.after(() => f.service.close());
+  await admit(f, message('6000', { channel: { guild_id: GUILD, type: 0 } }));
+  const long = 'x'.repeat(8001), addressed = `<@${BOT.id}> ${long}`;
+  for (const [i, patch] of [
+    { content: long }, { content: addressed, author: OTHER, mentions: [] },
+    { content: addressed, mentions: [BOT], webhook_id: '99' },
+    { content: addressed, author: BOT, mentions: [BOT] },
+  ].entries()) await f.service.processMessage(message(String(6010 + i), patch), BOT);
+  assert.equal(calls.length, 0); assert.equal(f.submissions.length, 0);
+  const rejected = message('6020', { content: addressed, mentions: [BOT] });
+  await f.service.processMessage(rejected, BOT);
+  await f.service.processMessage(rejected, BOT);
+  assert.equal(calls.length, 1); assert.equal(f.submissions.length, 0);
+  assert.equal((await f.settings.get('deliveries')).find(item => item.id === 'in:6020').error, 'discord_message_too_large');
+});
+
+for (const mode of ['direct', 'peer guild', 'human guild']) {
+  test(`current whitespace survives except existing human guild addressing cleanup: ${mode}`, async t => {
+    const f = fixture(); t.after(() => f.service.close());
+    const dm = mode === 'direct';
+    await admit(f, message('6100', { ...(dm ? { guild_id: undefined, channel: { type: 1 } } : {}) }));
+    const original = '  \tindented 😀\n  tail  \n';
+    const content = dm ? original : `<@${BOT.id}> ${original}`;
+    const expected = mode === 'human guild' ? original.trim() : content;
+    await f.service.processMessage(message('6101', { content, author: mode === 'peer guild' ? OTHER : USER, mentions: dm ? [] : [BOT], ...(dm ? { guild_id: undefined } : {}) }), BOT);
+    assert.equal(f.submissions[0].displayMessage, expected);
+    assert.ok(f.submissions[0].message.endsWith(expected));
+    f.setTurn({ status: 'succeeded', result: { answerText: original } });
+    await f.service.reconcile(f.api);
+    assert.equal(f.sent.map(item => item.text).join(''), original);
+  });
+}
+
+test('4011 reports sharding required without exposing close reason or retrying', async t => {
+  const f = await gatewayFixture(); t.after(() => f.service.close());
+  f.ws.emit('close', { code: 4011, reason: 'PRIVATE token details' });
+  await until(async () => (await f.service.publicState()).transport.gateway === 'stopped');
+  const state = await f.service.publicState();
+  assert.equal(state.transport.error, 'discord_gateway_sharding_required');
+  assert.doesNotMatch(JSON.stringify(state), /PRIVATE|token details/);
+  assert.equal(f.time.handles.filter(item => !item.cleared).length, 0);
+});

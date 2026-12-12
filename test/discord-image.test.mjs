@@ -146,7 +146,7 @@ test('uncertain submission freezes exact bytes before submit and replays across 
   await service.processMessage(message, BOT); assert.equal(f.submissions.length, 2);
 });
 
-test('old Core deterministic rejection is terminal, but later validation after an ambiguous response preserves frozen bytes', async t => {
+test('generic Core deterministic rejection is terminal, but later validation after an ambiguous response preserves frozen bytes', async t => {
   for (const ambiguous of [false, true]) {
     let attempts = 0;
     const f = fixture({ submit: async () => { if (ambiguous && !attempts++) throw new Error('response_lost'); throw new Error('mod_capability_input_invalid'); } });
@@ -155,19 +155,27 @@ test('old Core deterministic rejection is terminal, but later validation after a
     const item = f.settings.data.get('deliveries')[0];
     assert.equal(item.status, ambiguous ? 'submitting' : 'failed');
     if (ambiguous) assert.equal(item.submission.attachments[0].content, DATA);
-    else { assert.equal(item.error, 'core_image_attachments_unavailable'); assert.equal(item.submission, null); }
+    else { assert.equal(item.error, 'core_turn_input_invalid'); assert.equal(item.submission, null); }
     assert.equal(f.calls.length, 1);
   }
 });
 
-test('stop resolves frozen admission, cancels owned receipt after input reclamation, and never redownloads', async t => {
+test('stop never submits a frozen admission; the drain reclaims its input without redownloading, then stop cancels the receipt', async t => {
   let attempts = 0;
   const f = fixture({ submit: async () => { if (!attempts++) throw new Error('response_lost'); return { turn: { id: 'receipt' } }; } }); t.after(() => f.service.close());
   await admit(f); await f.service.processMessage(image('1001'), BOT);
+  const frozen = structuredClone(f.settings.data.get('deliveries'));
   await f.service.processInteraction(command('2000', 'stop'), BOT, f.api);
+  assert.deepEqual(f.cancelled, []); assert.equal(f.submissions.length, 1);
+  assert.deepEqual(f.settings.data.get('deliveries'), frozen, 'cancelling must not start or alter an unreceipted admission');
+  assert.match(f.edits[0], /1 submission\(s\) could not be resolved and were not resubmitted; retry \/stop\./);
+  // Only the independent drain replays it, from the frozen bytes.
+  await f.service.reconcile(f.api);
+  assert.equal(f.calls.length, 1); assert.equal(f.submissions.length, 2);
+  await f.service.processInteraction(command('2001', 'stop'), BOT, f.api);
   assert.deepEqual(f.cancelled, ['receipt']); assert.equal(f.calls.length, 1);
   const item = f.settings.data.get('deliveries')[0]; assert.equal(item.status, 'interrupted'); assert.equal(item.submission, null);
-  assert.match(f.edits[0], /Cancellation request acknowledged: 1/);
+  assert.match(f.edits[1], /Cancellation request acknowledged: 1/);
   await f.service.processMessage(image('1001'), BOT); assert.equal(f.submissions.length, 2);
 });
 

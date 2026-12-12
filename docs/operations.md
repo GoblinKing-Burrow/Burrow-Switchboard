@@ -54,6 +54,7 @@ For Discord, check each bot's Message Content intent, View Channels, Send Messag
 | `telegram_image_download_failed` | Check Telegram connectivity/file availability; send a fresh image after fixing it. Failure details and token-bearing URLs are deliberately redacted |
 | `telegram_backlog_full` | All 200 records are protected uncertain submissions; inspect Core and resolve the backlog before ingesting more work |
 | `discord_gateway_intents_disallowed` | Enable Message Content Intent in the Discord Developer Portal; Switchboard retries with the saved token and clears the error after successful Gateway authentication. Token deletion/re-entry is unnecessary |
+| `discord_gateway_sharding_required` | Discord closed the Gateway with 4011. This connection does not support sharding; it remains stopped without automatic retries. Replacing a valid token does not address this requirement |
 | `discord_gateway_auth_failed` | Check the selected application's token and Gateway configuration; this fatal failure does not automatically retry. After correcting it, restart Receive messages using the existing saved token, or replace the token only if it is invalid |
 | `discord_token_missing` / `discord_auth_failed` / `discord_token_validation_failed` | Check the selected bot's write-only credential privately |
 | `discord_rate_limited` / `discord_gateway_unavailable` / `discord_request_failed` | Check outbound network/Discord availability and allow retry/reconnect; do not expose credentials |
@@ -79,7 +80,7 @@ Pending uncertain Core submissions temporarily retain their exact image bytes an
 
 ### Image/Core compatibility and interrupted inputs
 
-A first-attempt rejection known to occur before Core admission is terminal for that update: The delivery record contains a sanitized error (available in the mod-local bootstrap/configuration response), and polling continues to later text instead of wedging the bot. `core_image_attachments_unavailable` means Core rejected an image input with its generic input-invalid code; upgrade Core first, but this code alone does not prove a missing feature. Other codes are `core_turn_input_invalid`, `core_image_attachment_too_large`, `core_agent_not_found`, and `core_agent_disabled`.
+A first-attempt rejection known to occur before Core admission is terminal for that update: The delivery record contains a sanitized error (available in the mod-local bootstrap/configuration response), and polling continues to later text instead of wedging the bot. `core_turn_input_invalid` means Core rejected the input with its generic input-invalid code, with or without images; it does not establish missing image support. Legacy records may still contain `core_image_attachments_unavailable`; those records keep their existing terminal disposition. Other codes are `core_image_attachment_too_large`, `core_agent_not_found`, and `core_agent_disabled`.
 
 A lost acceptance response is different: exact frozen input stays pending under the original key, including during temporary Core-capability outages. Disabling/removing or reassigning its mapping interrupts frozen work and clears its stored bytes, even if an older record mislabeled it terminal. This cannot recall a Core turn already accepted. No automatic new-key retry is used for uncertain acceptance.
 
@@ -103,3 +104,28 @@ Both transports support image-only, text-plus-image and multiple-image results. 
 | `output_attachment_invalid` | Malformed/mismatched descriptor, filename or base64 response; investigate Core compatibility |
 
 Complete preflight runs before any transport send. These failures are terminal `failed` outcomes with sanitized codes; there is no automatic retry control. Once any send starts, a later error or crash is `unknown`, even if earlier text/images arrived. Check the destination before any manual follow-up; a fresh request may regenerate images or repeat tool side effects. Receipt descriptors can outlive retained bytes, and a job completing after a terminal Core receipt does not retroactively change that receipt. No preview URL fallback is used.
+
+### Command output and current-message boundaries
+
+Discord keeps command replies private. Output through 2,000 UTF-16 units appears
+inline; longer output is attached in full as `switchboard-command.txt` on the
+same deferred reply. The attachment avoids silent clipping without sending a
+public channel message. Provider upload failures and command reply recovery
+remain subject to the existing transport error and dedup behavior.
+
+Discord admits up to 8,000 UTF-16 units of current text after the existing human
+guild mention cleanup (including its surrounding whitespace trim). Direct and
+peer message whitespace counts toward this unchanged budget. Longer text produces a failed inbound
+record (`discord_message_too_large`) and a best-effort notice; no shortened turn
+or caption-only fallback is submitted, and images are not downloaded. The
+original remains at the provider. This is a local admission budget, not a claim
+about live Discord message capacity or model capacity. Existing uncertain
+submissions retain their frozen replay input.
+
+Telegram current text and supported image captions, Discord direct and peer text,
+and both transports' nonblank answer text preserve leading and trailing whitespace.
+Telegram routing entities and Discord peer mentions remain intact. Human guild
+Discord messages retain the existing removal of this bot's mentions and surrounding
+whitespace cleanup. Whitespace-only text without images still does not create a
+turn or send a blank answer; image-only handling and frozen replay inputs retain
+their existing behavior.

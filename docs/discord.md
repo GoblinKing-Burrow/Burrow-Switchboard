@@ -81,8 +81,10 @@ DM participant, or **Manage Server** / **Administrator** in guilds. Bots are ign
 Replies are ephemeral and mentions are suppressed. Commands never generate LLM prompts.
 
 - `/stop` cancels pending deliveries belonging to this mapped agent and current
-  session only. An ambiguous admission is resolved with its durable idempotency key
-  before cancellation; other sessions are not canceled.
+  session only; other sessions are not canceled. A submission with no Core receipt is
+  never submitted in order to cancel it: it is reported unresolved and left untouched
+  for reconciliation to resolve, after which `/stop` can cancel it. Turns Core reports
+  as already finished are counted separately, and their unsent replies are suppressed.
 - `/new` creates an owner-bound Core session and durably updates this channel's
   session binding. Prior sessions/history remain, but old replies are suppressed and
   pre-reset room history/quotes are not injected into the fresh session. Interaction

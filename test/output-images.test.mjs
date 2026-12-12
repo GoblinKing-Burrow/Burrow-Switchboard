@@ -192,8 +192,8 @@ for (const kind of ['telegram', 'discord']) {
   test(`${kind}: text chunks and multiple images preserve first-reply routing and transport-specific shape`, async t => {
     // Emoji straddles the nominal boundary; no split UTF-16 surrogate is sent.
     const limit = kind === 'telegram' ? 4000 : 2000;
-    const answer = `${'a'.repeat(limit - 1)}😀tail @everyone <@101>`;
-    const f = fixture(kind, { turn: receipt(undefined, `  ${answer}  `) }); t.after(() => f.service.close());
+    const answer = `  ${'a'.repeat(limit - 3)}😀tail @everyone <@101>  `;
+    const f = fixture(kind, { turn: receipt(undefined, answer) }); t.after(() => f.service.close());
     await f.service.reconcile(f.api);
     const textCalls = f.calls.filter(call => call.payload?.text || call.payload?.content);
     assert.equal(textCalls.length, 2);

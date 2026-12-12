@@ -26,7 +26,7 @@ const stamp = clock => new Date(clock()).toISOString();
 const fail = (code, statusCode = 400) => { throw Object.assign(new Error(code), { statusCode }); };
 const snowflake = value => typeof value === 'string' && /^\d{1,32}$/.test(value);
 const compare = (a, b) => a.length - b.length || a.localeCompare(b);
-const safeError = error => /^discord_(auth_failed|rate_limited|request_failed|response_invalid|token_missing|gateway_unavailable|gateway_auth_failed|gateway_intents_disallowed|delivery_outcome_unknown|backlog_full)$/.test(error?.message) ? error.message : 'discord_request_failed';
+const safeError = error => /^discord_(auth_failed|rate_limited|request_failed|response_invalid|token_missing|gateway_unavailable|gateway_auth_failed|gateway_sharding_required|gateway_intents_disallowed|delivery_outcome_unknown|backlog_full)$/.test(error?.message) ? error.message : 'discord_request_failed';
 function object(value, keys, code) {
   if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(key => !keys.includes(key))) fail(code);
   return value;
@@ -109,7 +109,20 @@ export function createDiscordApi({ token, fetchImpl = fetch } = {}) {
       }
     },
     interactionCallback: (interaction, body) => call('POST', `/interactions/${interaction.id}/${encodeURIComponent(interaction.token)}/callback`, body, { deadline: 2500, anonymous: true }),
-    interactionEdit: (interaction, content) => call('PATCH', `/webhooks/${interaction.application_id}/${encodeURIComponent(interaction.token)}/messages/@original`, { content: bounded(content, 2000), allowed_mentions: { parse: [], replied_user: false } }, { anonymous: true }),
+    interactionEdit: (interaction, content) => {
+      if (typeof content !== 'string') fail('discord_response_invalid');
+      const payload = { content, allowed_mentions: { parse: [], replied_user: false } };
+      let body = payload;
+      if (content.length > 2000) {
+        // Keep the deferred reply private and complete in one edit. Multiple
+        // follow-ups would introduce additional partial-send outcomes.
+        payload.content = 'Complete command output is attached as switchboard-command.txt.';
+        payload.attachments = [{ id: 0, filename: 'switchboard-command.txt' }];
+        body = new FormData(); body.set('payload_json', JSON.stringify(payload));
+        body.set('files[0]', new Blob([content], { type: 'text/plain;charset=utf-8' }), 'switchboard-command.txt');
+      }
+      return call('PATCH', `/webhooks/${interaction.application_id}/${encodeURIComponent(interaction.token)}/messages/@original`, body, { anonymous: true });
+    },
     getMe: options => call('GET', '/users/@me', undefined, options),
     getGatewayBot: options => call('GET', '/gateway/bot', undefined, options),
     getChannel: (channelId, options) => call('GET', channelPath(channelId), undefined, options),
@@ -364,7 +377,7 @@ export function createDiscordConnection(options = {}) {
       if (!accepted?.turn?.id) throw new Error('discord_response_invalid');
     } catch (error) {
       const failures = new Map(Object.entries({
-        mod_capability_input_invalid: item.submission.attachments?.length ? 'core_image_attachments_unavailable' : 'core_turn_input_invalid',
+        mod_capability_input_invalid: 'core_turn_input_invalid',
         image_attachment_too_large: 'core_image_attachment_too_large', agent_not_found: 'core_agent_not_found', agent_disabled: 'core_agent_disabled',
       }));
       const deterministic = !attempted && failures.get(error?.message);
@@ -441,12 +454,23 @@ export function createDiscordConnection(options = {}) {
     if (mapping.chatType !== 'direct' && !mentioned && !replied && !broadcastMention) return;
     // Preserve peer addressing, including bare and multi-bot summons. Human
     // mention/reply behavior remains unchanged; broadcast addressing is retained.
-    const clean = bounded(machine || mapping.chatType === 'direct' ? message.content.trim() : message.content.replace(new RegExp(`<@!?${bot.id}>`, 'g'), '').trim(), 8000);
-    if ((!clean && !hasAttachments) || !valid(gen)) return;
+    const clean = machine || mapping.chatType === 'direct' ? message.content : message.content.replace(new RegExp(`<@!?${bot.id}>`, 'g'), '').trim();
+    if ((!clean.trim() && !hasAttachments) || !valid(gen)) return;
     const existing = (await deliveries()).find(item => item.id === `in:${message.id}`);
     if (existing?.turnId || DONE.has(existing?.status)) return;
     if (existing?.submission) { await submit(existing, gen); return; }
     const base = { id: `in:${message.id}`, direction: 'inbound', messageId: message.id, channelId: message.channel_id, chatId: message.channel_id, guildId: mapping.guildId, chatTitle: mapping.chatTitle, chatType: mapping.chatType, agentId: mapping.agentId };
+    if (clean.length > 8000) {
+      // Retain the ingress budget without admitting an altered current message
+      // or downloading images for a caption that cannot be admitted whole.
+      await replace({ ...base, status: 'failed', error: 'discord_message_too_large' });
+      try {
+        const api = await messageApi();
+        if (api && valid(gen) && await mappingFor(base)) await api.sendMessage({ channelId: message.channel_id, replyToMessageId: message.id,
+          text: 'This message exceeds Switchboard’s 8,000 UTF-16-unit text limit. Nothing was submitted. Send a shorter message.', retryRateLimit: false, signal: abort.signal });
+      } catch { /* A failed advisory must not replay the rejected message. */ }
+      return;
+    }
     if (!coreAvailable()) {
       await replace({ ...base, status: 'failed', error: 'core_external_agent_turns_unavailable' }); return;
     }
@@ -461,7 +485,7 @@ export function createDiscordConnection(options = {}) {
         return;
       } finally { if (imageAborts.get(mapping.id) === controller) imageAborts.delete(mapping.id); }
     }
-    const display = clean || '[Image attached]';
+    const display = clean.trim() ? clean : '[Image attached]';
     const recipient = { agentId: mapping.agentId, botId: bot.id, username: bounded(bot.username, 180) || null, mention: `<@${bot.id}>` };
     let peers = [];
     if (mapping.guildId) {
@@ -530,14 +554,12 @@ export function createDiscordConnection(options = {}) {
     if (name === 'stop') {
       if (!context.agents.turns?.cancel) return 'Upgrade Core before using /stop.';
       let finished = 0, acknowledged = 0, unconfirmed = 0, unresolved = 0;
-      for (let item of await deliveries()) {
+      for (const item of await deliveries()) {
         if (!scoped(item, route) || !await active(gen)) continue;
-        // Resolve an ambiguous durable admission with its original idempotency key before canceling.
-        if (!item.turnId && item.submission) {
-          await submit(item, gen);
-          item = (await deliveries()).find(entry => entry.id === item.id);
-        }
-        if (!item?.turnId) { unresolved++; continue; }
+        // Never replay an ambiguous submission here: cancelling must not start
+        // work Core may never have received. The frozen input and its original
+        // idempotency key stay untouched for the reconcile drain to resolve.
+        if (!item.turnId) { unresolved++; continue; }
         const result = await context.agents.turns.cancel(item.turnId);
         const terminal = TERMINAL.has(result?.turn?.status);
         if (terminal || result?.cancellationRequested) {
@@ -545,7 +567,7 @@ export function createDiscordConnection(options = {}) {
           if (terminal) finished++; else acknowledged++;
         } else unconfirmed++;
       }
-      return `Already finished: ${finished}. Cancellation request acknowledged: ${acknowledged}. Cancellation not confirmed: ${unconfirmed}.${unresolved ? ` ${unresolved} submission(s) could not be resolved; retry /stop.` : ''} Already-completed side effects cannot be undone.`;
+      return `Already finished: ${finished}${finished ? ' (unsent replies suppressed)' : ''}. Cancellation request acknowledged: ${acknowledged}. Cancellation not confirmed: ${unconfirmed}.${unresolved ? ` ${unresolved} submission(s) could not be resolved and were not resubmitted; retry /stop.` : ''} Already-completed side effects cannot be undone.`;
     }
     if (name === 'new') {
       if (!context.agents.sessions?.create) return 'Upgrade Core before using /new.';
@@ -637,7 +659,7 @@ export function createDiscordConnection(options = {}) {
       if (!valid(gen) || !await mappingFor(item)) return;
       if (!TERMINAL.has(turn.status)) continue;
       if (turn.status !== 'succeeded') { await replace({ ...item, status: turn.status, error: 'agent_turn_failed' }); continue; }
-      const answer = String(turn.result?.answerText || '').trim();
+      const answer = String(turn.result?.answerText || '');
       const outboundId = `out:${turn.id}`;
       const existing = (await deliveries()).find(entry => entry.id === outboundId);
       if (existing && ['sending', 'delivered', 'unknown', 'interrupted', 'failed'].includes(existing.status)) {
@@ -654,13 +676,13 @@ export function createDiscordConnection(options = {}) {
         await replace({ ...item, status: 'failed', error: code }); continue;
       }
       if (!await active(gen) || !await mappingFor(item) || signal.aborted) return;
-      if (!answer && !images.length) { await replace({ ...item, status: 'delivered' }); continue; }
+      if (!answer.trim() && !images.length) { await replace({ ...item, status: 'delivered' }); continue; }
       // Write-ahead before *any* send. A crash or uncertain response becomes unknown, never replayed.
       const outbound = { id: outboundId, direction: 'outbound', channelId: item.channelId, chatId: item.channelId, guildId: item.guildId, agentId: item.agentId, turnId: turn.id, status: 'sending' };
       await replace(outbound);
       try {
         let index = 0;
-        const parts = chunks(answer);
+        const parts = chunks(answer.trim() ? answer : '');
         if (!parts.length && images.length) parts.push('');
         for (const part of parts) {
           if (!await active(gen) || !await mappingFor(item) || !valid(gen)) return;
@@ -806,7 +828,7 @@ export function createDiscordConnection(options = {}) {
         }
         if ([4004, 4010, 4011, 4012, 4013].includes(event.code)) {
           stopSocket();
-          serialize(() => state({ health: 'degraded', polling: 'stopped', gateway: 'stopped', error: 'discord_gateway_auth_failed' }, gen)).catch(() => {});
+          serialize(() => state({ health: 'degraded', polling: 'stopped', gateway: 'stopped', error: event.code === 4011 ? 'discord_gateway_sharding_required' : 'discord_gateway_auth_failed' }, gen)).catch(() => {});
           return;
         }
         reconnect(gen, [4007, 4009].includes(event.code));
