@@ -13,7 +13,7 @@ All mutations return the full aggregate public state. Use connection IDs from `c
 | `PUT /connections/:connectionId/servers/:guildId` | `{ "enabled": true }` | Authorize/resume an observed Discord server; false pauses inherited access |
 | `DELETE /connections/:connectionId/servers/:guildId` | None | Revoke server inheritance; explicit room overrides remain |
 | `POST /connections/:connectionId/token/clear` | None | Clear this credential, disable polling/gateway, preserve binding/state |
-| `DELETE /connections/:connectionId` | None | Stop and delete this connection's credential/state, not Core conversations |
+| `DELETE /connections/:connectionId` | None | Stop this connection. If still listed with `removalPending: true`, cleanup is incomplete (`removalPhase`: `stopping`, `protected`, or `cleanup`). Repeat DELETE to retry; edits return 409. Core conversations are not removed. |
 | `POST /connections/:connectionId/pending/:id/approve` | `{ "agentId": "<agent>" }` | Approve this bot's pending route; `{}` uses its assigned goblin (default-responder inheritance on both transports) |
 | `POST /connections/:connectionId/pending/:id/deny` | None | Deny this bot's current request |
 | `PUT /connections/:connectionId/mappings/:id` | `{ "agentId": "<agent>", "enabled": true }` | Update this bot's mapping; `enabled` required, `agentId` optional/nullable |

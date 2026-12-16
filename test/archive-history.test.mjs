@@ -115,15 +115,15 @@ test('archive persistence failure does not duplicate a confirmed transport send'
   await service.close();
 });
 
-test('archive failure cannot prevent startup or poison later worker use after a failed delete', async () => {
+test('archive failure cannot prevent startup and a failed delete fences the worker until retry', async () => {
   const routeId = createHash('sha256').update('telegram:42:root').digest('hex').slice(0, 24);
   const f = fixture({ connections: [connection], mappings: [{ id: routeId, chatId: '42', topicId: null, chatType: 'direct', agentId: 'agent', enabled: true }], deliveries: [event('in:1')] });
   const service = createSwitchboardService(options(f));
   f.failArchive(true); await service.start();
   await assert.rejects(service.removeConnection('default'), /disk_full/);
   f.failArchive(false);
-  await service.processMessage({ update_id: 20, message: { message_id: 20, chat: { id: 42, type: 'private' }, from: { id: 9, first_name: 'Human' }, text: 'controlled test input' } }, { id: '10', username: 'test_bot' });
-  assert.ok(f.data.get('deliveries').some(row => row.id === 'in:20' && row.turnId === 'turn'));
+  await assert.rejects(service.processMessage({}, {}), /connection_removal_pending/);
+  await service.removeConnection('default'); assert.deepEqual(f.data.get('connections'), []);
   await service.close();
 });
 
@@ -189,18 +189,18 @@ for (const transport of ['telegram', 'discord']) test(`${transport} bot removal 
   assert.ok(history.records.every(row => row.error === 'connection_stopped_for_removal'));
   assert.ok(history.records.every(row => row.transportType === transport));
   assert.doesNotMatch(JSON.stringify(history), /private-frozen-delete|private-image-delete|submission/);
-  assert.equal(f.data.has('deliveries'), false); assert.deepEqual(f.data.get('connections'), []);
+  assert.deepEqual(f.data.get('deliveries'), records); assert.equal(f.data.get('connections')[0].removal, 'protected');
   await service.close();
 });
 
 for (const transport of ['telegram', 'discord']) test(`${transport} failed registry deletion keeps frozen replay data and resumed outcomes supersede stop observations`, async () => {
   const chatId = transport === 'discord' ? '223456789012345678' : '42';
   const routeId = transport === 'discord' ? 'discord-route' : createHash('sha256').update('telegram:42:root').digest('hex').slice(0, 24);
-  const frozen = { message: 'private-replay-after-delete', displayMessage: 'private-replay-after-delete', agentId: 'agent', sessionId: 'saved-session' };
+  const frozen = { message: 'private-replay-after-delete', displayMessage: 'private-replay-after-delete', agentId: 'agent', sessionId: transport === 'discord' ? `discord:default:${chatId}` : 'telegram:42:root' };
   const retained = [event('in:submitting', { chatId, channelId: chatId, guildId: null, status: 'submitting', submission: frozen }), event('in:processing', { chatId, channelId: chatId, guildId: null, status: 'processing', turnId: 'turn', submission: frozen }), event('out:sending', { chatId, channelId: chatId, guildId: null, direction: 'outbound', status: 'sending' })];
   const f = fixture({ connections: [{ ...connection, transport }], configuration: { enabled: true, agentId: 'agent' }, mappings: [{ id: routeId, chatId, channelId: chatId, guildId: null, topicId: null, chatType: 'direct', agentId: 'agent', enabled: true }], deliveries: retained });
   const write = f.settings.set; let failRegistry = true; let now = Date.parse(AT) + 1000;
-  f.settings.set = async (key, value) => { if (failRegistry && key === 'connections' && value.length === 0) throw new Error('registry_write_failed'); return write(key, value); };
+  f.settings.set = async (key, value) => { if (failRegistry && key === 'connections' && value[0]?.removal === 'protected') throw new Error('registry_write_failed'); return write(key, value); };
   const service = createSwitchboardService({ ...options(f), clock: () => now });
   await assert.rejects(service.removeConnection('default'), /registry_write_failed/);
   assert.deepEqual(f.data.get('deliveries'), retained, 'stopping must not rewrite frozen transport replay data');
@@ -208,6 +208,9 @@ for (const transport of ['telegram', 'discord']) test(`${transport} failed regis
   const stopped = await service.archiveState();
   assert.equal(stopped.records.find(row => row.recordId === 'in:processing').status, 'interrupted');
   assert.equal(stopped.records.find(row => row.recordId === 'out:sending').status, 'unknown');
+  await assert.rejects(service.configureConnection('default', { enabled: true }), /connection_removal_pending/);
+  // Model explicit external restoration for the separate archive precedence check.
+  f.data.set('connections', [{ ...connection, transport }]);
   failRegistry = false; now += 1000;
   await service.configureConnection('default', { enabled: true });
   await service.reconcile({ sendMessage: async () => ({ id: '923456789012345678', message_id: 1 }) });
@@ -323,12 +326,14 @@ test('unchanged unresolved legacy row cannot overwrite a stopped observation dur
   const legacy = event('in:91', { updateId: 91, telegramMessageId: 91, submission: frozen, topicId: null });
   const f = fixture({ connections: [connection], configuration: { enabled: true, agentId: 'agent' }, mappings: [{ id: routeId, chatId: '42', topicId: null, chatType: 'direct', agentId: 'agent', enabled: true }], deliveries: [legacy] });
   const write = f.settings.set; let rejectDelete = true; let turns = 0;
-  f.settings.set = async (key, value) => { if (rejectDelete && key === 'connections' && value.length === 0) throw new Error('registry_write_failed'); return write(key, value); };
+  f.settings.set = async (key, value) => { if (rejectDelete && key === 'connections' && value[0]?.removal === 'protected') throw new Error('registry_write_failed'); return write(key, value); };
   f.context.agents.turns.submit = async () => ({ turn: { id: `turn-${++turns}`, status: 'succeeded' } });
   f.context.agents.turns.read = async id => ({ id, status: 'succeeded', result: { answerText: 'private-resumed-answer' } });
   const service = createSwitchboardService(options(f));
   await assert.rejects(service.removeConnection('default'), /registry_write_failed/);
   assert.deepEqual(f.data.get('deliveries'), [legacy]);
+  await assert.rejects(service.reconcile({}), /connection_removal_pending/);
+  f.data.set('connections', [connection]); // simulate explicit restoration for the timestamp tie check
   rejectDelete = false; await service.configureConnection('default', { enabled: true });
   const message = id => ({ update_id: id, message: { message_id: id, chat: { id: 42, type: 'private' }, from: { id: 9, first_name: 'Human' }, text: 'controlled replay test' } });
   const bot = { id: '10', username: 'test_bot' };
@@ -561,4 +566,75 @@ test('archive reads every buffer in ordered whole batches and never publishes a 
   await assert.rejects(failedService.archiveState(), /buffer_unreadable/);
   assert.deepEqual(writes, []); assert.equal(bad.data.has(ARCHIVE_KEY), false);
   await failedService.close();
+});
+
+for (const transport of ['discord', 'telegram']) {
+  for (const step of ['intent', 'secret', 'cleanup', 'first', 'middle', 'last', 'final']) test(`${transport} restart after ${step} failure deletes only its scope`, async () => {
+    const target = { id: 'target', name: 'Target', transport, botId: '123' };
+    const peer = { ...connection, name: 'Peer' };
+    const retained = [event('in:completed')];
+    const f = fixture({ connections: [peer, target], 'connection-target-deliveries': retained,
+      'connection-target-configuration': { enabled: true }, 'connection-target-mappings': [],
+      deliveries: [event('in:peer', { status: 'unknown' })] });
+    const secret = `connection-target-${transport}-bot-token`;
+    f.secrets.set(secret, 'fixture'); f.secrets.set('telegram-bot-token', 'peer');
+    const { set, delete: del } = f.settings, { clear } = f.context.secrets;
+    let fault = true, deletes = 0;
+    function trip(at) { if (fault && at === step) { fault = false; throw new Error('interrupted'); } }
+    f.settings.set = async (key, value) => {
+      if (key === 'connections') trip(({ stopping: 'intent', cleanup: 'cleanup' })[value[1]?.removal] || 'final');
+      return set(key, value);
+    };
+    f.context.secrets.clear = async key => { trip('secret'); return clear(key); };
+    f.settings.delete = async key => {
+      assert.ok(key.startsWith('connection-target-')); deletes++;
+      trip(({ 'connection-target-configuration': 'first', 'connection-target-deliveries': 'middle', 'connection-target-discord-recovery': 'last' })[key]);
+      return del(key);
+    };
+    let service = createSwitchboardService(options(f));
+    await assert.rejects(service.removeConnection(target.id), /interrupted/);
+    if (['intent', 'secret', 'cleanup'].includes(step)) assert.equal(deletes, 0);
+    if (step === 'intent') {
+      assert.equal(f.secrets.get(secret), 'fixture'); assert.deepEqual(f.data.get('connections'), [peer, target]);
+      await service.removeConnection(target.id);
+    } else await assert.rejects(service.configureConnection(target.id, { enabled: true }), /connection_removal_pending/);
+    await service.close();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      service = createSwitchboardService(options(f)); await service.start();
+      assert.deepEqual(f.data.get('connections'), [peer]); assert.equal(f.secrets.has(secret), false);
+      assert.equal(f.secrets.get('telegram-bot-token'), 'peer'); assert.equal(f.data.get('deliveries')[0].status, 'unknown');
+      assert.ok(![...f.data.keys()].some(key => key.startsWith('connection-target-')));
+      assert.ok((await service.archiveState()).records.some(row => row.recordId === 'in:completed'));
+      await service.close();
+    }
+  });
+  for (const key of [`${transport}-recovery`, transport === 'discord' ? 'command-interactions' : 'telegram-command-updates', 'deliveries']) test(`${transport} ${key} fences removal and restart`, async () => {
+    const value = key.endsWith('recovery') ? { id: 'pending', receipt: { inFlight: true } } : [event('in:frozen', { status: 'running', submission: { message: 'private-frozen' } })];
+    const f = fixture({ connections: [{ ...connection, transport }], configuration: { enabled: true }, [key]: value });
+    for (let i = 0; i < 2; i++) {
+      const service = createSwitchboardService(options(f)); if (i) await service.start();
+      const state = await service.removeConnection('default'); assert.equal(state.connections[0].removalPhase, 'protected');
+      assert.doesNotMatch(JSON.stringify(state), /private-frozen/); assert.deepEqual(f.data.get(key), value);
+      await assert.rejects(service.reconcile({}), /connection_removal_pending/); await service.close();
+    }
+  });
+}
+
+test('snapshot projects each batch before advancing; safe Unicode boundaries and final global ordering', async () => {
+  const f = fixture(); let reads = 0;
+  async function* sources() {
+    for (let i = 0; i < 128; i++) {
+      const items = Array.from({ length: 100 }, (_, j) => event(`${i}:${j}`, {
+        at: new Date(Date.parse(AT) + i * 100 + j).toISOString(), chatTitle: 'a'.repeat(255) + '🚀',
+      }));
+      Object.defineProperty(items[0], 'status', { get() { reads++; return 'delivered'; } });
+      const before = reads;
+      yield { connection: { ...connection, name: 'b'.repeat(79) + '🚀' }, deliveries: items };
+      assert.ok(reads > before);
+    }
+  }
+  const result = await createArchive({ settings: f.settings }).snapshot(sources());
+  assert.equal(result.records[0].recordId, '127:99'); assert.equal(result.coverage.truncated, true);
+  assert.equal(result.records[0].chatTitle, 'a'.repeat(255)); assert.equal(result.records[0].connectionName, 'b'.repeat(79));
+  assert.equal(result.records.length, ARCHIVE_LIMIT);
 });

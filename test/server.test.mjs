@@ -308,8 +308,8 @@ test('removing a bot aborts a blocked reconciliation send before draining its wo
   f.settings.set('deliveries', [{ id: 'in:1', direction: 'inbound', chatId: '42', topicId: null, agentId: 'hatchet', turnId: 'turn-1', status: 'processing' }]);
   await service.start(); await sending;
   await service.removeConnection('default');
-  assert.equal(aborted, true); assert.deepEqual((await service.publicState()).connections, []);
-  assert.equal(f.settings.has('deliveries'), false); assert.equal(f.secrets.has('telegram-bot-token'), false);
+  assert.equal(aborted, true); assert.equal((await service.publicState()).connections[0].removalPhase, 'protected');
+  assert.equal(f.settings.get('deliveries').some(row => row.receipt?.inFlight), true); assert.equal(f.secrets.has('telegram-bot-token'), false);
   await service.close();
 });
 

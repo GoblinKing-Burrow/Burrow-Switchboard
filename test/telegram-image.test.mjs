@@ -259,10 +259,8 @@ test('protected uncertain submissions survive a full delivery ledger and old wor
   const reads = [], sends = [];
   f.context.agents.turns.read = async id => { reads.push(id); return { id, status: id === 'old' ? 'succeeded' : 'queued', result: { answerText: 'answer' } }; };
   const api = { sendMessage: async input => sends.push(input.text) };
-  await assert.rejects(fresh.reconcile(api), /telegram_backlog_full/);
-  assert.deepEqual(reads, ['old']); assert.deepEqual(sends, []);
-  assert.equal(f.settings.get('deliveries').at(-1).status, 'succeeded');
-  f.settings.set('deliveries', f.settings.get('deliveries').filter(row => row.id !== frozen[1].id));
+  await fresh.reconcile(api); assert.deepEqual(reads, ['old', 'turn-1']); assert.deepEqual(sends, ['answer']);
+  for (const entry of frozen.slice(1)) assert.deepEqual(f.settings.get('deliveries').find(row => row.id === entry.id), entry);
   await fresh.reconcile(api);
   assert.deepEqual(sends, ['answer']); assert.equal(f.submissions.length, 1);
   assert.equal(f.settings.get('deliveries').find(row => row.id === saved.id).status, 'delivered');

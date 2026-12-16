@@ -4,7 +4,7 @@
 
 An inbound record tracks a Core turn. It can be `submitting`, `processing`, `succeeded`, `failed`, `interrupted` or `delivered`. `succeeded` means Core finished successfully; it is not synonymous with provider delivery. Image-only results are delivered as uploads. For a result with neither text nor attachments, Telegram preserves the legacy inbound `succeeded` outcome; Discord marks it `delivered` without posting a message.
 
-For text or image output, Switchboard writes an outbound `sending` record **before** calling the provider. Successful sends mark inbound and outbound records `delivered`. A send error produces outbound `unknown`, because a failed response does not establish that the provider received nothing. A `sending` record encountered during later reconciliation becomes `unknown` too.
+Before each provider call, Switchboard persists the output plan digest, confirmed part count and current attempt. A separate outbound diagnostic row is optional; the inbound checkpoint or its legacy recovery slot is authoritative. A confirmed prefix is never sent again. A verified HTTP 429 can be retried after the recorded deadline. An interrupted attempt, ambiguous error or changed plan stops delivery as `unknown`; cancellation does not undo a confirmed part.
 
 **Unknown outcomes are not automatically resent.** This intentionally favors avoiding duplicate messages. Telegram answers are split into 4,000-Unicode-code-point chunks; Discord answers into at most 2,000-UTF-16-unit chunks. Some chunks might have arrived before a later chunk failed. Inspect the provider channel before taking any manual follow-up action. The current UI/API has no retry, replay or delivery-reset operation. A new user message is a new agent turn, not a retry of the old reply, and could repeat side effects.
 
@@ -24,7 +24,11 @@ A Gateway rejection for disallowed intents (`4014` / `discord_gateway_intents_di
 
 Disabling polling/the gateway pauses both ingestion and reconciliation. Clearing the token additionally removes the secret. Existing Core turns are not canceled by those settings actions. Shutdown aborts network work and waits for the service loop/serialized queue to finish.
 
-State survives through host settings/secrets, but collections are bounded. The per-connection 200-record combined delivery limit can remove old Telegram records, including accepted work still pending under enough traffic; frozen uncertain submissions are protected from eviction. If every record is protected, Telegram reports `telegram_backlog_full` and stops ingesting until space is available. Discord protects unresolved and unknown deliveries from eviction and reports `discord_backlog_full` when no completed non-unknown record can be removed; a 32,000,000-byte delivery-state ceiling also applies. Do not treat this initial implementation as an unbounded durable outbox or unlimited audit trail.
+Each connection allows 200 delivery rows and 32,000,000 serialized UTF-8 bytes. New admissions pay for later receipt transitions up front. Only resolved rows can make space; otherwise admission reports `telegram_backlog_full` or `discord_backlog_full`. One separate legacy checkpoint per connection permits serialized drain even at capacity. An uncertain checkpoint that cannot be folded safely can block other legacy work. Check configuration `recovery.legacySlot` and `recovery.unresolvedCommands`. Do not clear state to force progress.
+
+An accepted turn is read by ID. An uncertain Core submission can be reclaimed independently of provider redelivery using the exact frozen input, original owned key and unchanged authorization. Missing proof leaves the row pending. This is not permission to retry uncertain provider sends. Each command journal holds 200 IDs including unresolved work. An interrupted side effect is not repeated. Older completed IDs can age out; this is not unlimited deduplication.
+
+Removing a bot stops its worker and fences the identity. A pending removal retains unresolved work, not a working connection. Retry removal or restart to resume interrupted cleanup; neither forces deletion of protected work. No automatic expiry or force-delete control is provided. A stop observation in Archive is not confirmation of Core cancellation or successful deletion.
 
 ## Shutdown and interrupted transport
 
@@ -103,15 +107,14 @@ Both transports support image-only, text-plus-image and multiple-image results. 
 | `output_attachment_too_large` / `output_attachment_too_many` | Reduce output size/count to the limits above |
 | `output_attachment_invalid` | Malformed/mismatched descriptor, filename or base64 response; investigate Core compatibility |
 
-Complete preflight runs before any transport send. These failures are terminal `failed` outcomes with sanitized codes; there is no automatic retry control. Once any send starts, a later error or crash is `unknown`, even if earlier text/images arrived. Check the destination before any manual follow-up; a fresh request may regenerate images or repeat tool side effects. Receipt descriptors can outlive retained bytes, and a job completing after a terminal Core receipt does not retroactively change that receipt. No preview URL fallback is used.
+Complete preflight runs before any transport send. These failures are terminal `failed` outcomes with sanitized codes; there is no automatic retry control. An ambiguous in-flight send is `unknown` even if earlier text/images arrived. Check the destination before any manual follow-up; a fresh request may regenerate images or repeat tool side effects. Receipt descriptors can outlive retained bytes, and a job completing after a terminal Core receipt does not retroactively change that receipt. No preview URL fallback is used.
 
 ### Command output and current-message boundaries
 
 Discord keeps command replies private. Output through 2,000 UTF-16 units appears
 inline; longer output is attached in full as `switchboard-command.txt` on the
 same deferred reply. The attachment avoids silent clipping without sending a
-public channel message. Provider upload failures and command reply recovery
-remain subject to the existing transport error and dedup behavior.
+public channel message. Check Configuration for unconfirmed private replies. See the resource policy below.
 
 Discord admits up to 8,000 UTF-16 units of current text after the existing human
 guild mention cleanup (including its surrounding whitespace trim). Direct and
@@ -129,3 +132,87 @@ Discord messages retain the existing removal of this bot's mentions and surround
 whitespace cleanup. Whitespace-only text without images still does not create a
 turn or send a blank answer; image-only handling and frozen replay inputs retain
 their existing behavior.
+
+## Resource policy and recovery (2cc07edd)
+
+These are local operating budgets, not claims about optimal sizes or current
+provider maxima. No retained window or access rule changed. Evidence baseline:
+Dec 9 Switchboard collective audit on d614641, then e07d34c, 5966afb (delivery
+recovery) and 99bd7e2 (full Archive query). Tests here use controlled inputs.
+
+* **SB04.** Pending chats (100 per bot) and observed Discord servers (250) are
+  replaceable discovery caches, not approvals. A new request may displace one;
+  new activity can surface it again. Telegram refreshes in place. This bounds
+  storage from unapproved sources. Keep separate 250 mapping and Discord 250
+  server grant budgets: these lists are read and rewritten as whole values,
+  including paused assignments. Overflow must refuse a new grant, not evict
+  an existing one. See mapping and inherited route capacity tests; Settings
+  discloses discovery turnover. No automatic growth or policy migration.
+* **SB05.** Keep the 1.2s inventory and 1.4s overall suggestion races to leave
+  time for the callback; these do not cancel underlying work. A failed or late
+  lookup offers an unavailable notice, not a model. Selecting it changes
+  nothing. A successful empty match has no suggestions. Narrow searches before
+  Discord's 25-choice display limit. Revalidate identity and permissions on use.
+* **SB06 / SB10.** Discord command completion is not reply delivery. New done
+  markers start with unconfirmed reply status. Only a successful original edit
+  and status write confirm one. Configuration counts recent unconfirmed edits
+  (including expired tokens, upload errors, in-flight edits and lost responses);
+  legacy records provide no proof. Check current session state with `/status`
+  or `/model` before acting. No private result or interaction token is retained:
+  expiry cannot be repaired by replaying a command or publishing to a channel.
+  On both transports retain 200 durable command markers per bot; only terminal
+  markers rotate. This bounds serialized rewrites without sacrificing unresolved
+  effects. The 500 Discord promises only coalesce recent events. Beyond the
+  windows there is no exactly-once guarantee. Telegram reserves reply space
+  before effects and can retry a definitively rate-limited reply, not an unknown
+  effect. See recovery-discord, Telegram command and lost private edit tests.
+* **SB07.** Keep Discord input 4 images, 20 MiB each and combined, 15 seconds
+  per batch. 20 MiB already needs ~28 million base64 bytes before metadata in
+  a 32 million byte replay ledger. Output preflight on either bridge retains
+  10 files, 10 MiB each, 20 MiB combined and 30 seconds for reads: total bytes
+  alone cannot bound many tiny reads or one stalled read. These bound payload,
+  not peak heap or decoder safety. Reject the whole result on preflight failure;
+  do not send the caption alone. Check Core originals. Keep ownership, signature,
+  route and no-redirect checks. After dispatch retain confirmed prefix and stop
+  on ambiguity; no automatic unknown-part retry. See image boundary, aggregate
+  and multipart restart fixtures. No live upload guarantee.
+* **SB09 / SB13 / CORE-26.** Keep the first 10,000 terminal metadata records in
+  Archive order subject to the 8,000,000-byte record budget. Count bounds tiny
+  rows; bytes bound wide rows. This is not replay storage. Metadata projections
+  (256 UTF-16 units, bot name 80) avoid split surrogate pairs; not grapheme-aware.
+  Full internal compound keys still distinguish similar abbreviated labels.
+  No continuation to evictions. Search uses the complete query over the retained
+  snapshot; the 50-row display step does not request another scan.
+
+  **Total work disposition:** keep one complete scan per snapshot. Each bot's
+  delivery write precedes separate Archive capture. A crash in between need not
+  leave a gap flag; skipping any bot based on previous success could silently
+  lose its only terminal evidence. An authoritative index would need atomic
+  coordination with the replay ledger. Instead project each eight-bot batch
+  before advancing; do not accumulate every private buffer. The 17-bot gated
+  test observes all 17 reads, peak eight, no partial publication on failure.
+  The 128 × 100 fixture checks incremental projection and newest-last input
+  surviving global retention. For B bots, N observations and U distinct merged
+  identities, still B ledger reads, O(N + U log U) processing plus serialization,
+  O(U) compact metadata plus a batch, not constant total work. No cross-bot
+  snapshot isolation or latency guarantee. Settings refresh is separate and
+  still reads the complete configuration; no hidden connection cutoff.
+* **SB11.** Support context is not an export. Keep 100 rooms per transport,
+  50 messages per room, 4,000 text units, 512,000 serialized bytes and about
+  16,000 prompt bytes. Separate fan-out, storage and prompt budgets prevent a
+  busy room or huge quote consuming all resources. Earlier context can be
+  omitted. See history bounds and room isolation tests; no private-chat pooling.
+* **SB12.** Keep explicit local validation (80-unit name, 4,096-unit token,
+  1,024-unit Telegram file path, 4,096-unit Discord CDN URL, 15s identity check).
+  These bound repeated labels, credential/path construction and blocking service
+  time. Dec 9 UI/API probes at 80/81 and 4096/4097 found matching rejection;
+  no valid rejected provider sample justifies broadening. Retain immutable bot
+  identity, credential omission and strict host/path validation.
+* **SB14.** Single Gateway session only. Required sharding (4011) stops the
+  connection. Do not infer membership from local grants. Multiple sockets would
+  need independent sequence/resume ownership and coordinated Identify budgets;
+  a shard tuple alone could drop events. No multi-shard support claimed.
+  For an exhausted session budget, honor valid positive reset milliseconds in
+  timer-safe steps, then recheck before Identify. First scheduled heartbeat uses
+  jitter, subsequent ticks the supplied interval. See fake socket ACK, 4011 and
+  long reset tests. No live policy or large-guild experiment.

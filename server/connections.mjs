@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { createArchive } from './archive.mjs';
 import { createRoomHistory } from './room-history.mjs';
-import { createTelegramApi, createTelegramConnection } from './telegram.mjs';
-import { createDiscordApi, createDiscordConnection } from './discord.mjs';
+import { createTelegramApi, createTelegramConnection, telegramProtected } from './telegram.mjs';
+import { createDiscordApi, createDiscordConnection, discordProtected } from './discord.mjs';
 
-const STATE_KEYS = ['configuration', 'transport-state', 'mappings', 'pending-admissions', 'deliveries', 'servers', 'observed-guilds', 'command-interactions', 'telegram-command-updates'];
+const STATE_KEYS = ['configuration', 'transport-state', 'mappings', 'pending-admissions', 'deliveries', 'servers', 'observed-guilds', 'command-interactions', 'telegram-command-updates', 'telegram-recovery', 'discord-recovery'];
 const fail = (message, statusCode = 400) => { throw Object.assign(new Error(message), { statusCode }); };
 function inputObject(input, allowed) {
   if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(key => !allowed.includes(key))) fail('connection_invalid');
@@ -57,7 +57,7 @@ export function createSwitchboardService(options = {}) {
   }
   async function telegramBots() {
     const list = await registry();
-    return Promise.all(list.filter(item => kindFor(item.id) === 'telegram').map(async item => {
+    return Promise.all(list.filter(item => !item.removal && kindFor(item.id) === 'telegram').map(async item => {
       const state = await context.settings.get(key(item.id, 'transport-state'), {});
       return { id: item.botId || state?.bot?.id, username: state?.bot?.username };
     }));
@@ -68,7 +68,7 @@ export function createSwitchboardService(options = {}) {
   async function discordBots(room) {
     const list = await registry();
     const enabledAgents = new Set((await context.agents.list()).filter(agent => agent.enabled).map(agent => agent.id));
-    const bots = await Promise.all(list.filter(item => kindFor(item.id) === 'discord').map(async item => {
+    const bots = await Promise.all(list.filter(item => !item.removal && kindFor(item.id) === 'discord').map(async item => {
       try {
         const read = (name, fallback) => context.settings.get(key(item.id, name), fallback);
         const [configuration, state, routes, grants] = await Promise.all([
@@ -141,22 +141,35 @@ export function createSwitchboardService(options = {}) {
     }
     return workers.get(id);
   }
-  async function entry(id) {
+  async function entry(id, removing = false) {
     const list = await registry();
     const found = list.find(item => item.id === id);
     if (!found) fail('connection_not_found', 404);
+    if (found.removal && !removing) fail('connection_removal_pending', 409);
     return { list, found };
+  }
+  async function recoveryState(id) {
+    const kind = kindFor(id);
+    const slot = await context.settings.get(key(id, `${kind}-recovery`), null);
+    const commands = await context.settings.get(key(id, kind === 'discord' ? 'command-interactions' : 'telegram-command-updates'), []);
+    const unresolvedCommands = commands.filter(row => kind === 'discord' ? row.status !== 'done' : !Number.isSafeInteger(row)).length;
+    if (!slot && !unresolvedCommands) return {};
+    return { recovery: { unresolvedCommands, legacySlot: slot ? (slot.receipt?.inFlight || slot.status === 'unknown' ? 'uncertain' : 'occupied') : null } };
   }
   async function publicState() {
     const list = await registry();
-    const connections = await Promise.all(list.map(async item => ({ id: item.id, name: item.name, transportType: kindFor(item.id), ...await worker(item.id).publicState() })));
+    const connections = await Promise.all(list.map(async item => ({ id: item.id, name: item.name, transportType: kindFor(item.id), ...(item.removal ? {
+      removalPending: true, removalPhase: item.removal, enabled: false, tokenConfigured: await context.secrets.has(tokenKey(item.id)),
+      bot: { configured: false }, transport: { enabled: false, health: 'stopped', polling: 'stopped', error: 'connection_removal_pending' },
+      mappings: [], pending: [], deliveries: [],
+    } : { ...await worker(item.id).publicState(), ...await recoveryState(item.id) }) })));
     const legacy = connections.find(item => item.id === 'default');
     const coreAgentTurns = connections[0]?.coreAgentTurns || (context.agents?.turns?.submit && context.agents?.turns?.read ? { available: true } : { available: false, reason: 'core_external_agent_turns_unavailable' });
     return { ...(legacy || { enabled: false, tokenConfigured: false, bot: { configured: false }, transport: { enabled: false, health: 'stopped', polling: 'stopped' }, mappings: [], pending: [], deliveries: [] }), coreAgentTurns, connections };
   }
   async function deleteAgentReferences(agentId) {
     const list = await registry();
-    for (const item of list) await worker(item.id).deleteAgentReferences(agentId);
+    for (const item of list) if (!item.removal) await worker(item.id).deleteAgentReferences(agentId);
     return publicState();
   }
   async function pruneMissingAgents() {
@@ -165,6 +178,7 @@ export function createSwitchboardService(options = {}) {
     const present = new Set(agents.map(agent => agent.id));
     const list = await registry();
     for (const item of list) {
+      if (item.removal) continue;
       const service = worker(item.id), state = await service.publicState();
       const referenced = new Set([state.agentId, ...(state.mappings || []).map(route => route.agentId)].filter(id => typeof id === 'string'));
       for (const id of referenced) if (!present.has(id)) await service.deleteAgentReferences(id);
@@ -178,17 +192,15 @@ export function createSwitchboardService(options = {}) {
   }
   async function archiveState() {
     const list = await registry();
-    const snapshot = await archive.snapshot(async () => {
-      const sources = [];
+    const snapshot = await archive.snapshot(async function* () {
       const batchSize = 8;
       for (let i = 0; i < list.length; i += batchSize) {
         const batch = list.slice(i, i + batchSize);
-        sources.push(...await Promise.all(batch.map(async connection => ({
+        yield* await Promise.all(batch.map(async connection => ({
           connection: { ...connection, transport: kindFor(connection.id) },
           deliveries: await context.settings.get(key(connection.id, 'deliveries'), []),
-        }))));
+        })));
       }
-      return sources;
     });
     archiveRetry = false;
     if (archiveError) await context.settings.set('archive-history-gap', true);
@@ -216,6 +228,7 @@ export function createSwitchboardService(options = {}) {
       if (item.id === id || kindFor(item.id) !== kind) continue;
       const state = await context.settings.get(key(item.id, 'transport-state'), {});
       let otherId = item.botId || state?.bot?.id;
+      if (item.removal && !otherId && item.bindingUnknown) fail('connection_removal_pending', 409);
       const saved = await context.secrets.get(tokenKey(item.id));
       if (saved === token) fail(`${kind}_bot_already_connected`, 409);
       // Old installations may not yet have polled once. Resolve their identity
@@ -286,26 +299,55 @@ export function createSwitchboardService(options = {}) {
     await worker(id).clearToken();
     return publicState();
   }
+  // Registry writes are the lifecycle fence. A stopped entry owns its identity
+  // until every scoped delete has succeeded, including across process loss.
   async function remove(id) {
-    const { list, found } = await entry(id);
-    // Disable first, invalidate any long-poll result, then drain this worker.
-    await worker(id).clearToken();
-    await worker(id).close();
-    // Preserve every retained outcome before deleting the transport buffers.
-    // Failure stops removal here; the disabled connection remains recoverable.
-    workers.delete(id);
-    const stoppedAt = new Date((options.clock || Date.now)()).toISOString();
-    const retained = await context.settings.get(key(id, 'deliveries'), []);
-    // This records the completed bridge stop, not Core cancellation or a
-    // successful registry deletion. Never mutate frozen replay inputs.
-    const stopped = retained.map(item => (['submitting', 'processing', 'sending'].includes(item.status) || (kindFor(id) === 'telegram' && item.direction === 'inbound' && item.submission && !item.turnId))
-      ? { ...item, status: item.status === 'sending' ? 'unknown' : 'interrupted', error: 'connection_stopped_for_removal', updatedAt: stoppedAt }
-      : item);
-    await archive.capture([{ connection: { ...found, transport: kindFor(id) }, deliveries: stopped }]);
-    await archiveState();
-    kinds.delete(id);
-    await context.settings.set('connections', list.filter(item => item.id !== id));
+    const { list, found } = await entry(id, true);
+    const kind = kindFor(id);
+    const mark = async fields => {
+      const marker = { ...found, ...fields };
+      await context.settings.set('connections', list.map(item => item.id === id ? marker : item));
+      Object.assign(found, fields);
+    };
+    if (!found.removal) {
+      const state = await context.settings.get(key(id, 'transport-state'), {});
+      const botId = found.botId || (state?.bot?.id ? String(state.bot.id) : null);
+      const bindingUnknown = !botId && (found.bindingUnknown || await context.secrets.has(tokenKey(id)));
+      try {
+        await mark({ removal: 'stopping', stoppedAt: new Date((options.clock || Date.now)()).toISOString(), botId, bindingUnknown });
+      } finally {
+        // A lost write acknowledgement is ambiguous. Quiesce even then; do
+        // not clear credentials or destroy any records on a failed write.
+        await workers.get(id)?.close();
+        workers.delete(id);
+      }
+    }
+    if (found.removal !== 'cleanup') {
+      await workers.get(id)?.close();
+      workers.delete(id);
+      await context.secrets.clear(tokenKey(id));
+      const retained = await context.settings.get(key(id, 'deliveries'), []);
+      const slot = await context.settings.get(key(id, `${kind}-recovery`), null);
+      const stopped = retained.map(item => {
+        const receipt = slot && slot.id === item.id ? slot.receipt : item.receipt;
+        const uncertain = item.status === 'sending' || receipt?.inFlight || receipt?.unknown;
+        if (!uncertain && !['submitting', 'processing'].includes(item.status) && !(kind === 'telegram' && item.direction === 'inbound' && item.submission && !item.turnId)) return item;
+        return { ...item, status: uncertain ? 'unknown' : 'interrupted', error: 'connection_stopped_for_removal', updatedAt: found.stoppedAt };
+      });
+      await archive.capture([{ connection: { ...found, transport: kind }, deliveries: stopped }]);
+      await archiveState();
+      const protects = kind === 'discord' ? discordProtected : telegramProtected;
+      const commands = kind === 'discord' ? 'command-interactions' : 'telegram-command-updates';
+      if (protects('deliveries', retained) || slot != null || protects(commands, await context.settings.get(key(id, commands), []))) {
+        if (found.removal !== 'protected') await mark({ removal: 'protected' });
+        return publicState();
+      }
+      await mark({ removal: 'cleanup' });
+    }
     for (const name of STATE_KEYS) await context.settings.delete(key(id, name));
+    await context.settings.set('connections', list.filter(item => item.id !== id));
+    kinds.delete(id);
+    identities.delete(id);
     return publicState();
   }
   const action = (id, method, args) => serialize(async () => {
@@ -316,12 +358,17 @@ export function createSwitchboardService(options = {}) {
   });
   function start() {
     return serialize(async () => {
+      for (const item of await registry()) {
+        if (!item.removal) continue;
+        try { await remove(item.id); }
+        catch { context.logger?.error?.('connection_removal_pending', { id: item.id }); }
+      }
       try { await archiveState(); } catch { await markArchiveFailure(); }
       try { await pruneMissingAgents(); } catch (error) { context.logger?.error?.('switchboard_agent_reconciliation_failed', { code: error?.message || 'agent_directory_unavailable' }); }
       started = true;
       for (const item of await registry()) {
         if (controller.signal.aborted) return;
-        worker(item.id).start();
+        if (!item.removal) worker(item.id).start();
       }
     });
   }

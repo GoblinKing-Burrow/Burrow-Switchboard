@@ -8,6 +8,45 @@ const MAX_PENDING = 100;
 const MAX_MAPPINGS = 250;
 const MAX_DELIVERIES = 200;
 const MAX_COMMANDS = 200;
+const MAX_LEDGER_BYTES = 32_000_000;
+const COMMAND_REPLY_BYTES = 64_000;
+const COMMAND_KEY = 'telegram-command-updates';
+const RECOVERY_KEY = 'telegram-recovery';
+const BOT_API = Symbol('telegram-api');
+const RATE_LIMIT = Symbol('telegram-429');
+const bytes = value => Buffer.byteLength(JSON.stringify(value));
+const finished = row => ['delivered', 'failed', 'interrupted'].includes(row?.status);
+const protectedRow = row => !finished(row) || Boolean(row.unresolved || row.submission || row.receipt?.inFlight || row.receipt?.unknown);
+
+// Called by the registry under its connection lifecycle fence. Do not infer
+// safety from a terminal display status alone (notably legacy frozen inputs).
+export function telegramProtected(key, value) {
+  if (value == null) return false;
+  if (key === RECOVERY_KEY) return true;
+  if (key === COMMAND_KEY) return !Array.isArray(value) || value.some(row => !Number.isSafeInteger(row));
+  if (key === 'deliveries') return !Array.isArray(value) || value.some(protectedRow);
+  return false;
+}
+
+// Physical headroom, not just a count check: the admission write exercises
+// the host byte limit before Core can accept. A bounded turn ID (<=512 JSON
+// bytes), 64-hex plan, counters, deadline and sanitized errors fit this space.
+function reserve(row, mirrorCost = 0) {
+  const { reserve: unused, ...base } = row;
+  if (!base.receipt || finished(base) || base.status === 'unknown') return base;
+  const used = bytes([base.receipt, base.status, base.error, base.turnId]);
+  if (used > 1024) throw new Error('telegram_backlog_full');
+  // Up to 1,536 bytes may be exchanged for a diagnostics mirror.
+  return { ...base, reserve: ' '.repeat(2560 - used - mirrorCost) };
+}
+function planHash(item, parts) {
+  const hash = createHash('sha256');
+  hash.update(JSON.stringify([item.chatId, item.topicId, item.telegramMessageId, item.turnId, item.agentId, item.sessionId]));
+  for (const { text, image } of parts) hash.update(JSON.stringify(image
+    ? ['image', image.name, image.mimeType, createHash('sha256').update(image.bytes).digest('hex')]
+    : ['text', text]));
+  return hash.digest('hex');
+}
 const TELEGRAM_MESSAGE_LIMIT = 4000;
 const REQUEST_TIMEOUT_MS = 30_000;
 // Telegram's hosted Bot API permits downloads up to 20 MiB. A base64 data URL
@@ -46,7 +85,7 @@ function boundedString(value, max, code = 'input_invalid') {
   return value.trim();
 }
 function publicError(error, fallback = 'telegram_unavailable') {
-  const known = new Set(['telegram_auth_failed', 'telegram_rate_limited', 'telegram_request_failed', 'telegram_response_invalid', 'telegram_token_missing', 'telegram_backlog_full', 'core_external_agent_turns_unavailable']);
+  const known = new Set(['telegram_auth_failed', 'telegram_rate_limited', 'telegram_request_failed', 'telegram_response_invalid', 'telegram_token_missing', 'telegram_backlog_full', 'telegram_recovery_deferred', 'core_external_agent_turns_unavailable']);
   return known.has(error?.message) ? error.message : fallback;
 }
 function stableId(value) { return createHash('sha256').update(String(value)).digest('hex').slice(0, 24); }
@@ -180,13 +219,20 @@ export function createTelegramApi({ token, fetchImpl = fetch }) {
       throw new Error('telegram_request_failed');
     }
     if (response.status === 401 || response.status === 403) throw new Error('telegram_auth_failed');
-    if (response.status === 429) throw new Error('telegram_rate_limited');
+    if (response.status === 429) {
+      let seconds;
+      try { seconds = (await waitForTransport(requestSignal, () => response.json()))?.parameters?.retry_after; } catch {}
+      const header = Number(response.headers?.get?.('retry-after'));
+      const delay = Math.max(1, ...[seconds, header].filter(x => Number.isSafeInteger(x) && x > 0));
+      throw Object.assign(new Error('telegram_rate_limited'), { [RATE_LIMIT]: true, retryMs: delay * 1000 });
+    }
     let payload;
     try { payload = await waitForTransport(requestSignal, () => response.json()); } catch { throw new Error('telegram_response_invalid'); }
     if (!response.ok || payload?.ok !== true) throw new Error('telegram_request_failed');
     return payload.result;
   }
   return Object.freeze({
+    [BOT_API]: true,
     getMe: options => call('getMe', {}, options),
     getMyCommands: options => call('getMyCommands', {}, options),
     setMyCommands: (commands, options) => call('setMyCommands', { commands }, options),
@@ -278,23 +324,32 @@ export function createTelegramConnection({ context, connectionId = 'default', fe
     return { ...route, topicId, ...(binding || {}) };
   }
   async function pending() { return boundedList(await setting('pending-admissions', []), MAX_PENDING); }
-  async function deliveries() { return boundedList(await setting('deliveries', []), MAX_DELIVERIES); }
+  async function deliveries() {
+    const list = await setting('deliveries', []);
+    if (!Array.isArray(list)) throw new Error('telegram_backlog_full');
+    return [...list]; // never slice protected legacy rows or mutate the store before commit
+  }
+  const updateKey = id => connectionId === 'default' ? `telegram-update-${id}` : `telegram-${connectionId}-update-${id}`;
   async function replaceDelivery(item) {
     const list = await deliveries();
     const index = list.findIndex(entry => entry.id === item.id);
-    if (index >= 0) list[index] = { ...list[index], ...item, updatedAt: nowIso(clock) };
-    else {
-      // Keep frozen input, accepted turns awaiting delivery, and ambiguous sends.
-      if (list.length >= MAX_DELIVERIES) {
-        const removable = list.findLastIndex(entry => !entry.submission && ['delivered', 'failed', 'interrupted'].includes(entry.status) &&
-          !(entry.direction === 'outbound' && list.some(peer => peer.direction === 'inbound' && peer.turnId === entry.turnId && !['delivered', 'failed', 'interrupted'].includes(peer.status))));
-        if (removable < 0) throw new Error('telegram_backlog_full');
-        list.splice(removable, 1);
-      }
-      list.unshift({ ...item, createdAt: item.createdAt || nowIso(clock), updatedAt: nowIso(clock) });
+    const row = reserve({ ...(index >= 0 ? list[index] : { createdAt: nowIso(clock) }), ...item, updatedAt: nowIso(clock) });
+    // A legacy status-only transition can be known not to grow without
+    // touching large private attachment bodies.
+    const nonGrowing = index >= 0 && row.submission === list[index].submission &&
+      bytes({ ...row, submission: null }) <= bytes({ ...list[index], submission: null });
+    if (index >= 0) list[index] = row;
+    else list.unshift(row);
+    let size = nonGrowing ? 0 : bytes(list);
+    while (list.length > MAX_DELIVERIES || size > MAX_LEDGER_BYTES) {
+      const removable = list.findLastIndex(entry => entry !== row && !protectedRow(entry) &&
+        !(entry.direction === 'outbound' && list.some(peer => peer.direction === 'inbound' && peer.turnId === entry.turnId && protectedRow(peer))));
+      if (removable < 0) throw new Error('telegram_backlog_full');
+      size -= bytes(list[removable]) + 1;
+      list.splice(removable, 1);
     }
     await write('deliveries', list);
-    return index >= 0 ? list[index] : list[0];
+    return row;
   }
   function wake() { wakeResolve?.(); wakeResolve = null; }
   function wait(ms) {
@@ -321,7 +376,7 @@ export function createTelegramConnection({ context, connectionId = 'default', fe
       coreAgentTurns: coreStatus(),
       mappings: approved.map(({ sessions: _sessions, ...item }) => ({ ...item, agentName: names.get(item.agentId) || item.agentId })),
       pending: requests,
-      deliveries: recent.map(({ submission: _submission, ...item }) => ({ ...item, agentName: names.get(item.agentId) || item.agentId })),
+      deliveries: recent.map(({ submission: _submission, reserve: _reserve, receipt: _receipt, ...item }) => ({ ...item, agentName: names.get(item.agentId) || item.agentId })),
     };
   }
   async function validateAgent(agentId) {
@@ -398,13 +453,10 @@ export function createTelegramConnection({ context, connectionId = 'default', fe
     if (captionedVideo) {
       signal.throwIfAborted();
       api ??= createTelegramApi({ token: await context.secrets.get('telegram-bot-token'), fetchImpl });
-      await api.sendMessage({ chatId: mapping.chatId, topicId, replyToMessageId: message.message_id,
-        text: 'Video isn’t supported here. Your caption wasn’t sent to the agent. Send it as a text message instead.',
-        signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]) });
-      return;
+      return processCommand(update, null, mapping, api, signal);
     }
     const existing = (await deliveries()).find(item => item.id === `in:${update.update_id}`);
-    if (existing?.turnId || (existing?.status === 'interrupted' && !existing.submission) || (existing?.status === 'failed' && !existing.submission && (String(existing.error || '').startsWith('telegram_image_') || TERMINAL_CORE_FAILURES.has(existing.error)))) return;
+    if (existing?.unresolved || existing?.status === 'unknown' || existing?.turnId || (existing?.status === 'interrupted' && !existing.submission) || (existing?.status === 'failed' && !existing.submission && (String(existing.error || '').startsWith('telegram_image_') || TERMINAL_CORE_FAILURES.has(existing.error)))) return;
     signal.throwIfAborted();
     if (!coreStatus().available) {
       // If acceptance was already uncertain, do not advance the provider
@@ -415,63 +467,72 @@ export function createTelegramConnection({ context, connectionId = 'default', fe
     }
     // Routing selects recipients; it must not erase the human addressing that
     // lets a goblin recognize a summons, including a bare or multi-bot @ping.
+    if (existing?.submission) {
+      if (!ownedInput(existing) || !await deliveryRoute(existing) || String(existing.chatId) !== String(message.chat.id) || existing.topicId !== topicId) {
+        throw new Error('telegram_recovery_deferred');
+      }
+      return submitFrozen(existing, existing.submission, true, signal);
+    }
     const cleanText = messageText(message);
     if (!cleanText.trim() && !hasImage) return;
-    const inbound = { id: `in:${update.update_id}`, direction: 'inbound', updateId: update.update_id, telegramMessageId: message.message_id, chatId: mapping.chatId, topicId: mapping.topicId, chatTitle: mapping.chatTitle, chatType: mapping.chatType, agentId: existing?.submission?.agentId || mapping.agentId };
-    let submission = existing?.submission;
-    if (!submission) {
-      let attachments;
-      if (hasImage) {
-        try {
-          const candidates = imageCandidates(message);
-          if (!api) api = createTelegramApi({ token: await context.secrets.get('telegram-bot-token'), fetchImpl });
-          signal.throwIfAborted();
-          const downloadSignal = AbortSignal.any([signal, AbortSignal.timeout(30_000)]);
-          let image;
-          for (const candidate of candidates) {
-            try { image = await api.image(candidate, { signal: downloadSignal }); break; }
-            catch (error) { if (error?.message !== 'telegram_image_too_large') throw error; }
-          }
-          if (!image) throw new Error('telegram_image_too_large');
-          attachments = [image];
-        } catch (error) {
-          signal.throwIfAborted();
-          const code = ['telegram_image_too_large', 'telegram_image_unsupported'].includes(error?.message) ? error.message : 'telegram_image_download_failed';
-          await replaceDelivery({ ...inbound, status: 'failed', error: code, at: nowIso(clock) });
-          return;
+    const inbound = { id: `in:${update.update_id}`, direction: 'inbound', updateId: update.update_id, telegramMessageId: message.message_id, chatId: mapping.chatId, topicId: mapping.topicId, chatTitle: mapping.chatTitle, chatType: mapping.chatType, agentId: mapping.agentId };
+    let attachments;
+    if (hasImage) {
+      try {
+        const candidates = imageCandidates(message);
+        if (!api) api = createTelegramApi({ token: await context.secrets.get('telegram-bot-token'), fetchImpl });
+        signal.throwIfAborted();
+        const downloadSignal = AbortSignal.any([signal, AbortSignal.timeout(30_000)]);
+        let image;
+        for (const candidate of candidates) {
+          try { image = await api.image(candidate, { signal: downloadSignal }); break; }
+          catch (error) { if (error?.message !== 'telegram_image_too_large') throw error; }
         }
+        if (!image) throw new Error('telegram_image_too_large');
+        attachments = [image];
+      } catch (error) {
+        signal.throwIfAborted();
+        const code = ['telegram_image_too_large', 'telegram_image_unsupported'].includes(error?.message) ? error.message : 'telegram_image_download_failed';
+        await replaceDelivery({ ...inbound, status: 'failed', error: code, at: nowIso(clock) });
+        return;
       }
-      signal.throwIfAborted();
-      const displayText = cleanText.trim() ? cleanText : IMAGE_LABEL;
-      // Freeze caption, history, target and the image bytes before Core can
-      // accept. Replays never redownload or recompute any of these inputs.
-      submission = {
-        agentId: mapping.agentId,
-        sessionId: sessionFor(mapping),
-        displayMessage: displayText,
-        message: telegramPrompt({ ...message, text: displayText }, mapping, (await roomHistory.context(mapping, message, { connectionId, historyAfter: mapping.historyAfter, historyAfterAt: mapping.historyAfterAt })).filter(item => mapping.chatType === 'group' || mapping.historyAfter == null || item.messageId > mapping.historyAfter), bot),
-        idempotencyKey: connectionId === 'default' ? `telegram-update-${update.update_id}` : `telegram-${connectionId}-update-${update.update_id}`,
-        ...(attachments ? { attachments } : {}),
-      };
     }
+    signal.throwIfAborted();
+    const displayText = cleanText.trim() ? cleanText : IMAGE_LABEL;
+    // Freeze caption, history, target and the image bytes before Core can
+    // accept. Replays never redownload or recompute any of these inputs.
+    const submission = {
+      agentId: mapping.agentId,
+      sessionId: sessionFor(mapping),
+      displayMessage: displayText,
+      message: telegramPrompt({ ...message, text: displayText }, mapping, (await roomHistory.context(mapping, message, { connectionId, historyAfter: mapping.historyAfter, historyAfterAt: mapping.historyAfterAt })).filter(item => mapping.chatType === 'group' || mapping.historyAfter == null || item.messageId > mapping.historyAfter), bot),
+      idempotencyKey: updateKey(update.update_id),
+      ...(attachments ? { attachments } : {}),
+    };
     signal.throwIfAborted();
     // Once a previous attempt may have reached Core, even a later validation
     // failure cannot prove that the earlier receipt is absent (e.g. Core was
     // downgraded before retry). Keep reusing the frozen input in that case.
-    const priorUncertainAttempt = Boolean(existing?.submission);
-    await replaceDelivery({ ...inbound, sessionId: submission.sessionId, submission, status: 'submitting', error: null, at: nowIso(clock) });
+    return submitFrozen(inbound, submission, false, signal);
+  }
+  async function submitFrozen(inbound, submission, priorUncertainAttempt, signal) {
+    // A legacy frozen row is already durable; don't demand new headroom before reclaiming its ID.
+    if (!priorUncertainAttempt) await replaceDelivery({ ...inbound, sessionId: submission.sessionId, submission, receipt: {}, status: 'submitting', error: null, at: nowIso(clock) });
     // Do not start Core work after a disable, mapping change or shutdown. A
     // stored input is replayed if the update is later redelivered safely.
     signal.throwIfAborted();
     let accepted;
-    try { accepted = await context.agents.turns.submit(submission); }
-    catch (error) {
+    try {
+      const submit = () => context.agents.turns.submit(submission);
+      accepted = priorUncertainAttempt ? await waitForTransport(signal, submit) : await submit();
+    } catch (error) {
       const code = !priorUncertainAttempt && coreInputFailure(error);
       if (!code) throw error;
       await replaceDelivery({ ...inbound, submission: null, status: 'failed', error: code, at: nowIso(clock) });
       return;
     }
-    await replaceDelivery({ ...inbound, submission: null, turnId: accepted.turn.id, status: TERMINAL_TURNS.has(accepted.turn.status) ? accepted.turn.status : 'processing', error: null, at: nowIso(clock) });
+    if (typeof accepted?.turn?.id !== 'string' || !accepted.turn.id || bytes(accepted.turn.id) > 512) throw new Error('telegram_response_invalid');
+    return replaceDelivery({ id: inbound.id, submission: null, turnId: accepted.turn.id, status: TERMINAL_TURNS.has(accepted.turn.status) ? accepted.turn.status : 'processing', error: null, at: nowIso(clock) });
   }
   async function runMessage(update, bot, api, parentSignal = controller.signal) {
     const local = new AbortController();
@@ -482,22 +543,45 @@ export function createTelegramConnection({ context, connectionId = 'default', fe
   async function processCommand(update, command, mapping, api, signal) {
     const { message, update_id: id } = update;
     if (!Number.isSafeInteger(id) || !Number.isSafeInteger(message.message_id)) return;
-    const ledger = boundedList(await setting('telegram-command-updates', []), MAX_COMMANDS);
-    if (ledger.includes(id)) return;
+    const ledger = [...await setting(COMMAND_KEY, [])];
+    if (ledger.some(entry => (entry?.id ?? entry) === id)) return;
+    while (ledger.length >= MAX_COMMANDS) {
+      const index = ledger.findLastIndex(Number.isSafeInteger);
+      if (index < 0) throw new Error('telegram_backlog_full');
+      ledger.splice(index, 1);
+    }
     signal.throwIfAborted();
     api ||= createTelegramApi({ token: await context.secrets.get('telegram-bot-token'), fetchImpl });
     signal.throwIfAborted();
     const sessionId = sessionFor(mapping);
     const scoped = item => item.direction === 'inbound' && item.agentId === mapping.agentId &&
       chatKey(item.chatId, item.topicId) === chatKey(mapping.chatId, mapping.topicId) && deliverySession(item) === sessionId;
-    const answer = await runTelegramCommand({
-      command, message, mapping, sessionId, context, api, signal,
+    // An interrupted effect cannot be rerun safely (e.g. /stop or /model).
+    // Keep its ID protected even if the outcome write fails after execution.
+    // Include space for a bounded private reply and its largest checkpoint
+    // before a command can mutate Core. Completed IDs collapse to numbers.
+    await write(COMMAND_KEY, [{ id, status: 'executing', reserve: ' '.repeat(COMMAND_REPLY_BYTES + 512) }, ...ledger]);
+    signal.throwIfAborted();
+    let uncertain = false;
+    const effect = operation => operation && (async (...args) => {
+      signal.throwIfAborted();
+      try { return await operation(...args); }
+      catch (error) { uncertain = true; throw error; }
+    });
+    // The command renderer converts capability errors to sanitized text. Keep
+    // effect uncertainty separate from whether that text was posted.
+    const { turns, sessions } = context.agents;
+    const commandContext = { ...context, agents: { ...context.agents,
+      turns: { ...turns, cancel: effect(turns?.cancel?.bind(turns)) },
+      sessions: { ...sessions, setModel: effect(sessions?.setModel?.bind(sessions)) },
+    } };
+    const answer = !command ? 'Video isn’t supported here. Your caption wasn’t sent to the agent. Send it as a text message instead.' : await runTelegramCommand({
+      command, message, mapping, sessionId, context: commandContext, api, signal,
       pending: async () => (await deliveries()).filter(item => scoped(item) && (item.submission || !['delivered', 'failed', 'interrupted', 'unknown'].includes(item.status))),
-      interrupt: item => replaceDelivery({ ...item, submission: null, status: 'interrupted', error: 'cancelled_by_command' }),
-      reset: async () => {
+      interrupt: effect(item => interruptRows(row => row.id === item.id, 'cancelled_by_command')),
+      reset: effect(async () => {
         // The session and message fence persist in the same write, separately
-        // for each exact chat/topic under its approved grant. A crash between
-        // Core creation and the write reuses the same Core idempotency key.
+        // for each exact chat/topic under its approved grant.
         if (mapping.historyAfter != null && message.message_id <= mapping.historyAfter) return;
         const created = await context.agents.sessions.create({ agentId: mapping.agentId, idempotencyKey: `telegram-${connectionId}-command-${id}` });
         if (created?.agentId !== mapping.agentId || typeof created.sessionId !== 'string' || !created.sessionId || created.sessionId.length > 128) throw new Error('telegram_command_response_invalid');
@@ -507,96 +591,233 @@ export function createTelegramConnection({ context, connectionId = 'default', fe
           ...route, sessions: { ...route.sessions, [chatKey(mapping.chatId, mapping.topicId)]: { sessionId: created.sessionId, historyAfter: message.message_id, historyAfterAt: message.date ? new Date(message.date * 1000).toISOString() : nowIso(clock) } },
         }));
         // The binding above fences old replies even if the ledger cleanup fails.
-        const recent = await deliveries();
-        const after = recent.map(item => scoped(item) && needsInterruption(item)
-          ? { ...item, sessionId, submission: null, status: 'interrupted', error: 'session_reset', updatedAt: nowIso(clock) } : item);
-        if (after.some((item, index) => item !== recent[index])) await write('deliveries', after);
-      },
+        await interruptRows(scoped, 'session_reset');
+      }),
     });
-    // Record the outcome before sending; ambiguous Telegram sends must never
-    // repeat state-changing commands or produce duplicate replies on replay.
-    await write('telegram-command-updates', [id, ...ledger].slice(0, MAX_COMMANDS));
-    for (const text of chunks(answer)) {
-      signal.throwIfAborted();
-      await api.sendMessage({ chatId: mapping.chatId, topicId: mapping.topicId, text, replyToMessageId: message.message_id,
-        signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]) });
+    const route = resolveMapping(await mappings(), mapping.chatId, mapping.topicId);
+    const item = { id, agentId: mapping.agentId, chatId: mapping.chatId, topicId: mapping.topicId,
+      sessionId: route ? sessionFor(route) : sessionId, telegramMessageId: message.message_id,
+      answer, uncertain, status: 'replying', receipt: {} };
+    if (bytes(item) > COMMAND_REPLY_BYTES) item.answer = 'Command response too large.';
+    item.reserve = ' '.repeat(384);
+    // A reset can also have cancelled older queued command replies.
+    await write(COMMAND_KEY, (await setting(COMMAND_KEY, [])).map(row => row?.id === id ? item : row));
+    await commandReply(item, api, signal, true);
+  }
+  async function commandReply(item, api, signal, propagate = false) {
+    const save = async (receipt, status) => {
+      const ledger = await setting(COMMAND_KEY, []);
+      const final = item.uncertain ? { id: item.id, status: 'effect_unknown' } : item.id;
+      const next = finished({ status }) ? final : status === 'unknown'
+        ? { id: item.id, status, receipt } : { ...item, receipt, reserve: ' '.repeat(384 - bytes(receipt)) };
+      await write(COMMAND_KEY, ledger.map(row => row?.id === item.id ? next : row));
+    };
+    await sendParts(item, chunks(item.answer).map(text => ({ text })), api, signal, save, propagate);
+  }
+  async function interruptRows(matches, error) {
+    const list = await deliveries();
+    const slot = await setting(RECOVERY_KEY, null);
+    const affected = new Map();
+    const after = list.map(item => {
+      if (item.direction !== 'inbound' || !matches(item) || !needsInterruption(item)) return item;
+      const receipt = slot?.id === item.id ? slot.receipt : item.receipt;
+      if (slot?.id === item.id && finished(slot)) return reserve({ ...item, receipt, status: slot.status, error: slot.error });
+      const ambiguous = receipt?.inFlight || receipt?.unknown || item.status === 'unknown';
+      const status = ambiguous ? 'unknown' : 'interrupted';
+      if (item.turnId) affected.set(item.turnId, status);
+      return reserve({ ...item, ...(item.submission && !item.turnId ? { unresolved: true } : {}), submission: null, receipt, status, error: ambiguous ? 'telegram_delivery_outcome_unknown' : error });
+    });
+    if (after.some((item, index) => item !== list[index])) {
+      await write('deliveries', after.map(row => row.direction === 'outbound' && affected.has(row.turnId) && ['retrying', 'pending', 'sending'].includes(row.status)
+        ? { ...row, status: row.status === 'sending' ? 'unknown' : affected.get(row.turnId), error } : row));
+      if (slot && affected.has(slot.turnId)) await write(RECOVERY_KEY, null);
     }
+    const commands = await setting(COMMAND_KEY, []);
+    const cancelled = commands.map(row => row?.status === 'replying' && matches(row)
+      ? (row.uncertain || row.receipt.inFlight ? { id: row.id, status: 'unknown' } : row.id) : row);
+    if (cancelled.some((row, index) => row !== commands[index])) await write(COMMAND_KEY, cancelled);
   }
   async function deliveryRoute(item) {
     const route = resolveMapping(await mappings(), item.chatId, item.topicId);
-    return route && route.enabled !== false && route.agentId === item.agentId && (!route.sessionId || route.sessionId === deliverySession(item));
+    return route && route.enabled !== false && route.agentId === item.agentId &&
+      (sessionFor(route) === deliverySession(item) || (item.turnId && !route.sessionId && !item.sessionId));
   }
-  async function reconcile(api, signal = controller.signal) {
-    const list = await deliveries();
-    for (const item of [...list].reverse()) {
+  async function sendParts(item, parts, api, signal, save, command = false) {
+    const prior = item.receipt || {};
+    if (prior.inFlight || prior.unknown) return save({ ...prior, unknown: true }, 'unknown', 'telegram_delivery_outcome_unknown');
+    if (prior.retryAt > clock()) return;
+    const hash = planHash(item, parts);
+    if ((prior.hash || prior.prefix || prior.total || prior.retryAt) && (prior.hash !== hash || prior.total !== parts.length || !Number.isSafeInteger(prior.prefix) || prior.prefix < 0 || prior.prefix > parts.length)) {
+      return save({ ...prior, unknown: true }, 'unknown', 'telegram_delivery_plan_changed');
+    }
+    const plan = { hash, total: parts.length };
+    if (prior.hash && prior.prefix === plan.total) return save(prior, 'delivered');
+    for (let prefix = prior.prefix || 0; prefix < parts.length; prefix++) {
       signal.throwIfAborted();
-      if (item.direction === 'outbound' && item.status === 'sending') {
-        await replaceDelivery({ ...item, status: 'unknown', error: 'telegram_delivery_outcome_unknown' });
+      if (!await deliveryRoute(item)) return save({ ...plan, prefix }, 'interrupted', 'mapping_unavailable');
+      const part = parts[prefix];
+      const flight = { ...plan, prefix, inFlight: true };
+      await save(flight, 'sending');
+      signal.throwIfAborted();
+      const deadline = AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]);
+      let posted;
+      try {
+        posted = await waitForTransport(deadline, () => api[part.image ? 'sendImage' : 'sendMessage']({
+          chatId: item.chatId, topicId: item.topicId, ...part, replyToMessageId: prefix === 0 ? item.telegramMessageId : null, signal: deadline,
+        }));
+        if (api[BOT_API] && !Number.isSafeInteger(posted?.message_id)) throw new Error('telegram_response_invalid');
+      } catch (error) {
+        signal.throwIfAborted(); // leave write-ahead intact, even for a late response
+        if (error?.[RATE_LIMIT]) {
+          const retryAt = Math.min(Number.MAX_SAFE_INTEGER, clock() + error.retryMs);
+          return save({ ...plan, prefix, retryAt }, 'retrying', 'telegram_rate_limited');
+        }
+        await save({ ...flight, unknown: true }, 'unknown', publicError(error));
+        if (command) throw error;
+        return;
+      }
+      // A failed checkpoint must *not* fall into the transport retry path.
+      await save({ ...plan, prefix: prefix + 1 }, prefix + 1 === parts.length ? 'delivered' : 'pending');
+      if (part.text && isRoom(item) && item.turnId) {
+        const bot = (await transport()).bot;
+        const agent = (await context.agents.list()).find(agent => agent.id === item.agentId);
+        await roomHistory.record(item, { message_id: posted?.message_id, date: posted?.date, text: part.text }, {
+          id: bot?.id || null, name: bot?.displayName || agent?.name || item.agentId,
+          username: bot?.username || null, kind: 'bot', agentId: item.agentId, connectionId,
+        }, { connectionId, confirmedSend: true });
+      }
+    }
+  }
+
+  // The inbound row owns the receipt. An outbound diagnostics mirror is
+  // optional and updated in the same write; never demand another row to send.
+  // A saturated legacy buffer has no reserved bytes. Journal one such turn
+  // separately, folding terminal status back before freeing that slot.
+  async function checkpoint(item, receipt, status, error = null) {
+    const list = await deliveries();
+    const index = list.findIndex(row => row.id === item.id);
+    const current = list[index];
+    const terminal = finished({ status }) || status === 'unknown';
+    const outId = `out:${item.turnId}`;
+    const peer = list.findIndex(row => row.id === outId);
+    const now = nowIso(clock);
+    const inbound = reserve({ ...current, receipt, status: terminal ? status : 'succeeded', error, updatedAt: now });
+    const mirror = { id: outId, direction: 'outbound', chatId: item.chatId, topicId: item.topicId, chatTitle: item.chatTitle,
+      chatType: item.chatType, agentId: item.agentId, sessionId: deliverySession(item), turnId: item.turnId,
+      status, error, at: list[peer]?.at || now, createdAt: list[peer]?.createdAt || now, updatedAt: now };
+    const slot = await setting(RECOVERY_KEY, null);
+    const ownsSlot = slot?.id === item.id && slot.turnId === item.turnId;
+    const legacyFull = !current.receipt && (list.length >= MAX_DELIVERIES || bytes(list) + bytes(inbound) - bytes(current) > MAX_LEDGER_BYTES);
+    if (ownsSlot || legacyFull) {
+      if (slot && !ownsSlot) throw new Error('telegram_backlog_full');
+      await write(RECOVERY_KEY, { id: item.id, turnId: item.turnId, receipt, status, error });
+      if (!terminal) return;
+      const compact = { ...current, status };
+      // Do not require any growth of a saturated legacy value.
+      const fits = bytes(list) + bytes(inbound) - bytes(current) <= MAX_LEDGER_BYTES;
+      list[index] = fits ? inbound : compact;
+      if (bytes(list) > MAX_LEDGER_BYTES) throw new Error('telegram_backlog_full');
+      await write('deliveries', list);
+      if (fits || (status !== 'unknown' && (!receipt?.prefix || status === 'delivered'))) await write(RECOVERY_KEY, null);
+      return;
+    }
+    const mirrorCost = bytes(mirror) + 1;
+    const addMirror = (receipt.total || error?.startsWith('output_attachment_')) && peer < 0 && list.length < MAX_DELIVERIES && mirrorCost + 128 <= 1536;
+    list[index] = reserve(inbound, peer >= 0 || addMirror ? mirrorCost : 0);
+    if (peer >= 0) list[peer] = mirror;
+    else if (addMirror) list.unshift(mirror);
+    if (bytes(list) > MAX_LEDGER_BYTES) throw new Error('telegram_backlog_full');
+    await write('deliveries', list);
+  }
+  function ownedInput(item) {
+    const frozen = item.submission;
+    // Core's owned external-turn idempotency contract is for exact input and
+    // key only. Never reconstruct legacy input, guess ownership or re-route it.
+    return !['interrupted', 'unknown'].includes(item.status) && !item.receipt?.inFlight && Number.isSafeInteger(item.updateId) && item.id === `in:${item.updateId}` &&
+      frozen.idempotencyKey === updateKey(item.updateId) && typeof frozen.message === 'string' && frozen.message &&
+      frozen.agentId === item.agentId && frozen.sessionId && (item.sessionId == null || frozen.sessionId === item.sessionId);
+  }
+  async function recoverFrozen(item, signal) {
+    if (!coreStatus().available || item.status !== 'submitting' || !ownedInput(item) || !await deliveryRoute(item)) return;
+    signal.throwIfAborted();
+    try { return await submitFrozen(item, item.submission, true, signal); }
+    catch { signal.throwIfAborted(); } // no later error disproves an earlier acceptance
+  }
+  async function reconcile(api, parent = controller.signal) {
+    const local = new AbortController();
+    outputReadController = local;
+    try { await drain(api, AbortSignal.any([parent, local.signal])); }
+    catch (error) { if (!local.signal.aborted) throw error; }
+    finally { if (outputReadController === local) outputReadController = null; }
+  }
+  async function drain(api, signal) {
+    const commands = await setting(COMMAND_KEY, []);
+    if (commands.some(row => row?.status === 'executing')) {
+      await write(COMMAND_KEY, commands.map(row => row?.status === 'executing' ? { id: row.id, status: 'effect_unknown' } : row));
+    }
+    for (const row of commands) {
+      signal.throwIfAborted();
+      if (row?.status === 'replying') await commandReply(row, api, signal);
+    }
+    const list = await deliveries();
+    let slot = await setting(RECOVERY_KEY, null);
+    if (slot && list.some(row => row.id === slot.id && row.turnId === slot.turnId && (finished(row) || row.status === 'unknown') && (row.receipt || row.status === 'delivered' || (row.status !== 'unknown' && !slot.receipt?.prefix)))) {
+      await write(RECOVERY_KEY, null);
+      slot = null;
+    }
+    for (const row of list) {
+      if (row.direction !== 'outbound' || row.status !== 'sending') continue;
+      if (!list.some(peer => peer.direction === 'inbound' && peer.turnId === row.turnId && peer.receipt?.inFlight && !finished(peer))) {
+        await replaceDelivery({ ...row, status: 'unknown', error: 'telegram_delivery_outcome_unknown' });
+      }
+    }
+    // Resume the singleton first, even if another older legacy row becomes
+    // ready while this one is waiting for its persisted 429 deadline.
+    const ordered = [...list].reverse();
+    if (slot) ordered.sort((a, b) => Number(b.id === slot.id) - Number(a.id === slot.id));
+    for (let item of ordered) {
+      signal.throwIfAborted();
+      if (item.direction !== 'inbound') continue;
+      if (item.submission && !item.turnId) item = await recoverFrozen(item, signal);
+      if (!item?.turnId || finished(item) || item.status === 'unknown') continue;
+      const active = await setting(RECOVERY_KEY, null);
+      if (active?.id === item.id && active.turnId === item.turnId) item = { ...item, receipt: active.receipt };
+      if (active && (active.id !== item.id || active.turnId !== item.turnId) && !item.receipt) continue;
+      const peer = list.find(row => row.id === `out:${item.turnId}`);
+      if (peer && (finished(peer) || peer.status === 'unknown' || (peer.status === 'sending' && !item.receipt?.inFlight))) {
+        await replaceDelivery({ ...item, status: peer.status === 'sending' ? 'unknown' : peer.status, error: peer.error || null });
         continue;
       }
-      if (item.direction !== 'inbound' || !item.turnId || ['delivered', 'failed', 'interrupted'].includes(item.status)) continue;
-      if (!await deliveryRoute(item)) { await replaceDelivery({ ...item, status: 'interrupted', error: 'mapping_unavailable' }); continue; }
+      const save = (...args) => checkpoint(item, ...args);
+      if (item.status === 'sending' || item.receipt?.inFlight || item.receipt?.unknown) {
+        await save({ ...item.receipt, unknown: true }, 'unknown', 'telegram_delivery_outcome_unknown');
+        continue;
+      }
+      if (active?.id === item.id && active.turnId === item.turnId && finished(active)) { await save(active.receipt, active.status, active.error); continue; }
+      if (item.receipt?.retryAt > clock()) continue;
+      if (!await deliveryRoute(item)) { await save(item.receipt || {}, 'interrupted', 'mapping_unavailable'); continue; }
       let turn;
-      try { turn = await context.agents.turns.read(item.turnId); }
-      catch { continue; }
-      if (!TERMINAL_TURNS.has(turn.status)) { await replaceDelivery({ ...item, status: 'processing' }); continue; }
-      if (turn.status !== 'succeeded') { await replaceDelivery({ ...item, status: turn.status, error: 'agent_turn_failed' }); continue; }
-      await replaceDelivery({ ...item, status: 'succeeded' });
+      try { turn = await waitForTransport(signal, () => context.agents.turns.read(item.turnId)); }
+      catch { signal.throwIfAborted(); continue; }
+      if (!turn || (turn.id != null && turn.id !== item.turnId) || !TERMINAL_TURNS.has(turn.status)) continue;
+      if (turn.status !== 'succeeded') { await save(item.receipt || {}, turn.status, 'agent_turn_failed'); continue; }
+      if (turn.id !== item.turnId) continue;
       const answer = String(turn.result?.answerText || '');
-      const outboundId = `out:${turn.id}`;
-      const current = (await deliveries()).find(entry => entry.id === outboundId);
-      if (current && ['sending', 'delivered', 'unknown', 'failed', 'interrupted'].includes(current.status)) {
-        if (current.status !== 'sending') await replaceDelivery({ ...item, status: current.status, error: current.error || null });
-        continue;
-      }
       let images;
-      const readController = new AbortController();
-      outputReadController = readController;
-      try { images = await readOutputImages(context.agents.turns, turn, AbortSignal.any([signal, readController.signal])); }
+      try { images = await readOutputImages(context.agents.turns, turn, signal); }
       catch (error) {
         signal.throwIfAborted();
-        if (readController.signal.aborted) return;
-        const code = outputAttachmentError(error);
-        await replaceDelivery({ id: outboundId, direction: 'outbound', chatId: item.chatId, topicId: item.topicId, agentId: item.agentId, sessionId: deliverySession(item), turnId: turn.id, status: 'failed', error: code });
-        await replaceDelivery({ ...item, status: 'failed', error: code });
+        await save(item.receipt || {}, 'failed', outputAttachmentError(error));
         continue;
-      } finally {
-        if (outputReadController === readController) outputReadController = null;
       }
       signal.throwIfAborted();
-      if (readController.signal.aborted || changing || !await deliveryRoute(item)) continue;
-      if (!answer.trim() && !images.length) continue; // Preserve legacy empty text-result outcome.
-      await replaceDelivery({ id: outboundId, direction: 'outbound', chatId: item.chatId, topicId: item.topicId, chatTitle: item.chatTitle, chatType: item.chatType, agentId: item.agentId, sessionId: deliverySession(item), turnId: turn.id, status: 'sending', at: nowIso(clock) });
-      try {
-        let first = true;
-        for (const part of chunks(answer.trim() ? answer : '')) {
-          signal.throwIfAborted();
-          if (!await deliveryRoute(item)) return;
-          const sendSignal = AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]);
-          const posted = await waitForTransport(sendSignal, () => api.sendMessage({ chatId: item.chatId, topicId: item.topicId, text: part, replyToMessageId: first ? item.telegramMessageId : null, signal: sendSignal }));
-          if (isRoom(item)) {
-            const bot = (await transport()).bot;
-            const agent = (await context.agents.list()).find(agent => agent.id === item.agentId);
-            await roomHistory.record(item, { message_id: posted?.message_id, date: posted?.date, text: part }, {
-              id: bot?.id || null, name: bot?.displayName || agent?.name || item.agentId,
-              username: bot?.username || null, kind: 'bot', agentId: item.agentId, connectionId,
-            }, { connectionId, confirmedSend: true });
-          }
-          first = false;
-        }
-        for (const image of images) {
-          signal.throwIfAborted();
-          if (!await deliveryRoute(item)) return;
-          const sendSignal = AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]);
-          await waitForTransport(sendSignal, () => api.sendImage({ chatId: item.chatId, topicId: item.topicId, image, replyToMessageId: first ? item.telegramMessageId : null, signal: sendSignal }));
-          first = false;
-        }
-        await replaceDelivery({ id: outboundId, status: 'delivered', error: null });
-        await replaceDelivery({ ...item, status: 'delivered' });
-      } catch (error) {
-        if (signal.aborted) throw error;
-        await replaceDelivery({ id: outboundId, status: 'unknown', error: publicError(error) });
+      if (changing) return;
+      if (!answer.trim() && !images.length && !item.receipt?.hash) {
+        if (item.status !== 'succeeded') await replaceDelivery({ ...item, status: 'succeeded' });
+        continue;
       }
+      const parts = [...chunks(answer.trim() ? answer : '').map(text => ({ text })), ...images.map(image => ({ image }))];
+      await sendParts(item, parts, api, signal, save);
     }
   }
   async function currentPoll(generation, token) {
@@ -672,7 +893,7 @@ export function createTelegramConnection({ context, connectionId = 'default', fe
     if (agentId !== previous.agentId) {
       const approved = await mappings();
       const inherited = approved.filter(route => route.inheritedAgent);
-      await write('deliveries', (await deliveries()).map(item => item.direction === 'inbound' && inherited.some(route => mappingAffectsItem(route, item, approved)) && needsInterruption(item) ? { ...item, submission: null, status: 'interrupted', error: 'agent_changed' } : item));
+      await interruptRows(item => inherited.some(route => mappingAffectsItem(route, item, approved)), 'agent_changed');
       await write('mappings', approved.map(route => route.inheritedAgent ? { ...route, agentId, sessions: undefined } : route));
     }
     await write('configuration', { enabled: value.enabled, agentId });
@@ -717,7 +938,7 @@ export function createTelegramConnection({ context, connectionId = 'default', fe
     const agentId = value.agentId === undefined ? changed.agentId : boundedString(value.agentId === null ? (await configuration()).agentId : value.agentId, 96, 'mapping_invalid');
     if (value.agentId !== undefined) await validateAgent(agentId);
     if (!value.enabled || changed.agentId !== agentId) {
-      await write('deliveries', (await deliveries()).map(item => item.direction === 'inbound' && mappingAffectsItem(changed, item, approved) && needsInterruption(item) ? { ...item, submission: null, status: 'interrupted', error: 'mapping_changed' } : item));
+      await interruptRows(item => mappingAffectsItem(changed, item, approved), 'mapping_changed');
     }
     approved[index] = { ...approved[index], ...(value.agentId === undefined ? {} : { inheritedAgent: value.agentId === null }), agentId, ...(changed.agentId !== agentId ? { sessions: undefined } : {}), enabled: value.enabled, updatedAt: nowIso(clock) };
     await write('mappings', approved); return publicState();
@@ -728,10 +949,7 @@ export function createTelegramConnection({ context, connectionId = 'default', fe
     if (!mapping) throw Object.assign(new Error('mapping_not_found'), { statusCode: 404 });
     // Retain history, but never send a queued reply after this route is removed
     // (including after restart or re-admission). Already sent messages are untouched.
-    const recent = await deliveries();
-    await write('deliveries', recent.map(item => mappingAffectsItem(mapping, item, approved) && item.direction === 'inbound' && needsInterruption(item)
-      ? { ...item, submission: null, status: 'interrupted', error: 'mapping_deleted', updatedAt: nowIso(clock) }
-      : item));
+    await interruptRows(item => mappingAffectsItem(mapping, item, approved), 'mapping_deleted');
     await write('pending-admissions', (await pending()).filter(item => item.id !== id));
     await write('mappings', approved.filter(item => item.id !== id));
     return publicState();

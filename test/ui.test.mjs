@@ -377,6 +377,7 @@ test('An explicit empty connections array stays empty even when legacy top-level
 test('Pending approval distinguishes inherited default, explicit agent, and no default', async t => {
   const initial = config(); initial.connections[0].agentId = 'hatchet';
   const f = setup(t, { section: 'pending-admissions', initial }); await settle(); await chooseBot(f, 'Primary');
+  assert.match(f.root.textContent, /100 pending chat requests/);
   let pending = requestRow(f.root, 'Primary Rob');
   let select = named(pending, 'select', 'Who answers in Primary Rob');
   assert.match(selectOptionWithText(select, 'bot default').textContent, /Hatchet/);
@@ -2138,4 +2139,15 @@ test('Removed Status content is absent from all remaining workspaces', async t =
   }
   assert.equal(settingsSections[0].id, 'configuration');
   assert.equal(writes(f.calls).length, 0);
+});
+
+test('Pending removal never announces success and retry targets the fenced bot', async t => {
+  const f = setup(t, { onRequest: ({ call, state }) => {
+    if (call.init.method === 'DELETE') Object.assign(state.connections.find(row => row.id === 'alerts'), { removalPending: true, removalPhase: 'protected' });
+    return state;
+  } });
+  await settle(); await openBot(f, 'Alerts'); f.host.confirmDecisions.push(true);
+  await click(button(f.root, 'Remove bot'));
+  assert.match(f.root.textContent, /Removal pending/); assert.doesNotMatch(f.root.textContent, /Alerts removed/);
+  await click(button(f.root, 'Retry removal')); assert.deepEqual(writes(f.calls).map(row => row.path), ['/connections/alerts', '/connections/alerts']);
 });

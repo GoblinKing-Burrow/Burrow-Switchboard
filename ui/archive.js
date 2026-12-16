@@ -67,7 +67,7 @@ export function mountArchive({ root, api, configureHeader, filters = {}, date = 
       participants: bots.map(bot => ({ id: bot.connectionId, label: `${botName(bot)}${duplicates.get(botName(bot)) > 1 ? ` (${bot.connectionId})` : ''} · ${transport(bot)}` })),
       participantLabel: 'Historical bot', participantsDisabled: !hasSnapshot,
       participantsStatus: hasSnapshot ? '' : error ? 'History unavailable. Retrying automatically.' : 'Loading history…',
-      searchPlaceholder: 'Search historical work and outcomes', searchMaxLength: 500,
+      searchPlaceholder: 'Search retained work and outcomes',
     };
     const key = JSON.stringify(header); if (key !== headerKey) { headerKey = key; configureHeader(header); }
   }
@@ -87,7 +87,7 @@ export function mountArchive({ root, api, configureHeader, filters = {}, date = 
       const p = el('p'); p.append(el('strong', '', `${label}: `), el('span', '', String(value))); article.append(p);
     }
     if (entry.error === 'connection_stopped_for_removal') article.append(el('p', 'archive-snapshot-note', 'The bridge stopped for bot removal. This does not establish whether the Core work stopped or an uncertain send reached its destination.'));
-    article.append(el('p', 'archive-snapshot-note', `Counts are matching retained records, not unique conversations or lifetime totals. Retention: up to ${snapshot.coverage.limit || 'the configured limit'} records${snapshot.coverage.byteLimit ? ` / ${snapshot.coverage.byteLimit} bytes` : ''}. Earlier versions retained only a limited delivery window; older work cannot be reconstructed.`));
+    article.append(el('p', 'archive-snapshot-note', `Metadata may be abbreviated (256 UTF-16 units; connection names 80). Counts are matching retained records, not unique conversations or lifetime totals. Retention: up to ${snapshot.coverage.limit || 'the configured limit'} records${snapshot.coverage.byteLimit ? ` / ${snapshot.coverage.byteLimit} bytes` : ''}. Earlier versions retained only a limited delivery window; older work cannot be reconstructed.`));
     article.append(el('p', 'archive-snapshot-note', 'Recorded delivery metadata. Message bodies and completed work artifacts are not stored in this archive.'));
     body.append(article); reader.append(toolbar, body); body.scrollTop = scroll;
   }
@@ -97,7 +97,7 @@ export function mountArchive({ root, api, configureHeader, filters = {}, date = 
     const oldList = Array.from(results.children).find(node => node.className === 'archive-session-list'); const listScroll = oldList?.scrollTop || 0;
     results.replaceChildren(); const matching = rows(), visible = matching.slice(0, pageSize);
     if (!visible.some(row => row.id === selected)) selected = visible[0]?.id || '';
-    const heading = el('div', 'archive-pane-heading'); const count = el('strong', '', hasSnapshot ? `${matching.length} records` : 'History unknown');
+    const heading = el('div', 'archive-pane-heading'); const count = el('strong', '', hasSnapshot ? `${matching.length} ${matching.length === 1 ? 'record' : 'records'}` : 'History unknown');
     count.setAttribute('role', 'status'); count.setAttribute('aria-live', 'polite'); heading.append(el('span', 'eyebrow', categories[category]), count); results.append(heading);
     if (hasSnapshot) {
       const counts = new Map(); for (const entry of matching) counts.set(entry.status || 'Unknown outcome', (counts.get(entry.status || 'Unknown outcome') || 0) + 1);

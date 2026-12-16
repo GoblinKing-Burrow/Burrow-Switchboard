@@ -16,7 +16,7 @@ function validRecord(item) {
   if (item.error !== undefined && !/^[a-z][a-z0-9_]{0,95}$/.test(item.error)) return false;
   return true;
 }
-const clean = (value, max = 256) => typeof value === 'string' || typeof value === 'number' ? String(value).slice(0, max) : undefined;
+const clean = (value, max = 256) => typeof value === 'string' || typeof value === 'number' ? String(value).slice(0, max).replace(/[\uD800-\uDBFF]$/, '').toWellFormed() : undefined;
 const iso = value => typeof value === 'string' && Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : undefined;
 
 export function createArchive({ settings, clock = Date.now }) {
@@ -50,8 +50,7 @@ export function createArchive({ settings, clock = Date.now }) {
     if (item.error) out.error = /^[a-z][a-z0-9_]{0,95}$/.test(item.error) ? item.error : 'delivery_failed';
     return out;
   }
-  function merge(state, batches, allowEqual = false, retries = []) {
-    const records = new Map(state.records.map(item => [item.id, item]));
+  function observe(records, batches, allowEqual, retries = []) {
     function* observations() {
       for (const { connection, deliveries, observedWrite = allowEqual } of batches) for (const item of deliveries || []) {
         const next = record(connection, item); if (next) yield { next, observedWrite: allowEqual && observedWrite };
@@ -68,6 +67,9 @@ export function createArchive({ settings, clock = Date.now }) {
       // freshness; only ordered transport writes may replace an equal-time row.
       if (!previous || nextTime > previousTime || (observedWrite && nextTime === previousTime)) records.set(next.id, next);
     }
+  }
+  function merge(state, batches, allowEqual = false, retries = [], records = new Map(state.records.map(item => [item.id, item]))) {
+    observe(records, batches, allowEqual, retries);
     let list = [...records.values()].sort((a, b) => (b.at || b.createdAt || '').localeCompare(a.at || a.createdAt || '') || a.id.localeCompare(b.id));
     let truncated = state.truncated || list.length > ARCHIVE_LIMIT;
     list = list.slice(0, ARCHIVE_LIMIT);
@@ -92,7 +94,12 @@ export function createArchive({ settings, clock = Date.now }) {
       // Read live buffers under the same queue as capture, not before enqueueing.
       const batches = typeof source === 'function' ? await source() : source;
       const retained = pending.get(settings);
-      const state = await read(); const next = { ...merge(state, batches, false, retained?.records), legacyImported: true };
+      const state = await read();
+      const records = new Map(state.records.map(item => [item.id, item]));
+      // Drop each batch of private replay buffers before requesting the next.
+      // Apply retention only after duplicate resolution and ordered retries.
+      for await (const batch of batches) observe(records, [batch], false);
+      const next = { ...merge(state, [], false, retained?.records, records), legacyImported: true };
       next.truncated ||= retained?.truncated || false;
       if (!state.legacyImported || JSON.stringify(next) !== JSON.stringify(state)) await settings.set(ARCHIVE_KEY, next);
       pending.delete(settings);

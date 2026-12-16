@@ -222,7 +222,7 @@ function timers() {
   };
 }
 async function gatewayFixture(options = {}) {
-  MockSocket.instances = []; const time = timers(); const f = fixture({ WebSocketImpl: MockSocket, retryDelayMs: 3, reconcileIntervalMs: 20, ...options, ...time });
+  MockSocket.instances = []; const time = timers(); const f = fixture({ random: () => 0.5, WebSocketImpl: MockSocket, retryDelayMs: 3, reconcileIntervalMs: 20, ...options, ...time });
   await f.service.start(); await until(() => MockSocket.instances.length === 1);
   return { ...f, time, ws: MockSocket.instances[0] };
 }
@@ -235,7 +235,7 @@ test('Gateway native open/hello identify, heartbeat ACK, missed ACK reconnect an
   assert.equal(ws.sent[0].op, 2); assert.equal(ws.sent[0].d.intents, 37377); assert.equal(ws.sent[0].d.token, 'secret');
   ws.packet({ op: 0, t: 'READY', s: 10, d: { session_id: 'session', resume_gateway_url: 'wss://gateway.discord.gg' } });
   await until(async () => (await f.service.publicState()).transport.gateway === 'active');
-  f.time.fire(100); assert.deepEqual(ws.sent.at(-1), { op: 1, d: 10 });
+  f.time.fire(50); assert.deepEqual(ws.sent.at(-1), { op: 1, d: 10 });
   ws.packet({ op: 11 }); f.time.fire(100); assert.equal(ws.closed, false);
   f.time.fire(100); assert.equal(ws.closed, true); f.time.fire(3);
   await until(() => MockSocket.instances.length === 2); const resumed = MockSocket.instances[1];
@@ -297,7 +297,7 @@ test('repeated intent rejection backs off, drops resume state, respects the sess
   let remaining = 10;
   const f = await gatewayFixture({ fetchImpl: async url => {
     if (url.endsWith('/users/@me')) return response(BOT);
-    if (url.endsWith('/gateway/bot')) return response({ url: 'wss://gateway.discord.gg', session_start_limit: { remaining, reset_after: 600_000 } });
+    if (url.endsWith('/gateway/bot')) return response({ url: 'wss://gateway.discord.gg', session_start_limit: { remaining, reset_after: 2_147_483_647 + 12345 } });
     return response([]);
   } }); t.after(() => f.service.close());
   let ws = f.ws;
@@ -312,7 +312,7 @@ test('repeated intent rejection backs off, drops resume state, respects the sess
     f.time.fire(delay); await until(() => MockSocket.instances.length === count + 1);
     ws = MockSocket.instances.at(-1); ws.emit('open'); ws.packet({ op: 10, d: { heartbeat_interval: 100 } });
     assert.equal(ws.url, 'wss://gateway.discord.gg/?v=10&encoding=json'); assert.equal(ws.sent[0].op, 2, '4014 cannot resume the rejected session');
-    f.time.fire(100); assert.deepEqual(ws.sent.at(-1), { op: 1, d: null }); ws.packet({ op: 11 });
+    f.time.fire(50); assert.deepEqual(ws.sent.at(-1), { op: 1, d: null }); ws.packet({ op: 11 });
   }
   remaining = 0;
   ws.emit('close', { code: 4014 }); await f.service.publicState();
@@ -320,7 +320,8 @@ test('repeated intent rejection backs off, drops resume state, respects the sess
   f.time.fire(300_000); await until(async () => (await f.service.publicState()).transport.error === 'discord_rate_limited');
   assert.equal(MockSocket.instances.length, count, 'do not IDENTIFY with an exhausted session budget');
   remaining = 10;
-  f.time.fire(600_000); await until(() => MockSocket.instances.length === count + 1);
+  f.time.fire(2_147_483_647); await settle(); assert.equal(MockSocket.instances.length, count);
+  f.time.fire(12345); await until(() => MockSocket.instances.length === count + 1);
   ws = MockSocket.instances.at(-1); ws.emit('open'); ws.packet({ op: 10, d: { heartbeat_interval: 100 } });
   assert.equal((await f.service.publicState()).transport.error, 'discord_rate_limited');
   ws.packet({ op: 0, t: 'READY', s: 1, d: { session_id: 'new-session' } }); await f.service.publicState();
@@ -407,7 +408,7 @@ test('queued stale READY or RESUMED cannot clear an intent error, restore a sess
     assert.equal(next.sent[0].op, 2); assert.equal(next.url, 'wss://gateway.discord.gg/?v=10&encoding=json');
     await f.service.publicState(); assert.equal((await f.service.publicState()).transport.error, 'discord_gateway_intents_disallowed');
     assert.equal(f.time.handles.filter(item => !item.cleared && item.ms === 15000).length, 1, 'new socket retains its handshake deadline');
-    f.time.fire(100); assert.deepEqual(next.sent.at(-1), { op: 1, d: null });
+    f.time.fire(50); assert.deepEqual(next.sent.at(-1), { op: 1, d: null });
     next.packet({ op: 0, t: 'READY', s: 1, d: { session_id: 'current-session' } }); await f.service.publicState();
     assert.equal((await f.service.publicState()).transport.error, null);
   });
@@ -431,7 +432,7 @@ test('already-received ordinary dispatch survives a non-resumable socket close w
   f.time.fire(3); await until(() => MockSocket.instances.length === 2);
   const next = MockSocket.instances[1]; next.emit('open'); next.packet({ op: 10, d: { heartbeat_interval: 100 } });
   assert.equal(next.sent[0].op, 2);
-  f.time.fire(100); assert.deepEqual(next.sent.at(-1), { op: 1, d: null }, 'old dispatch cannot acknowledge a sequence on the new session');
+  f.time.fire(50); assert.deepEqual(next.sent.at(-1), { op: 1, d: null }, 'old dispatch cannot acknowledge a sequence on the new session');
 });
 
 test('slow retry error persistence cannot overwrite a later disabled connection', async t => {
@@ -632,8 +633,8 @@ test('full inbound ledger gives best-effort feedback per addressed Gateway event
   assert.equal(f.submissions.length, 1); assert.equal(notices.length, 3);
   const [accepted] = await f.settings.get('deliveries'); await f.settings.set('deliveries', [accepted, ...rows.slice(1)]);
   f.setTurn({ status: 'succeeded', result: { answerText: 'done' } });
-  await assert.rejects(f.service.reconcile(f.api), /discord_backlog_full/);
-  assert.equal(notices.length, 3); assert.equal(f.sent.length, 0); assert.equal(f.submissions.length, 1);
+  await f.service.reconcile(f.api); await f.service.reconcile(f.api);
+  assert.equal(notices.length, 3); assert.equal(f.sent.length, 1); assert.equal(f.submissions.length, 1);
 });
 
 test('outbound REST content preserves boundary whitespace exactly and configure requires a bot identity', async () => {
@@ -1256,4 +1257,29 @@ test('4011 reports sharding required without exposing close reason or retrying',
   assert.equal(state.transport.error, 'discord_gateway_sharding_required');
   assert.doesNotMatch(JSON.stringify(state), /PRIVATE|token details/);
   assert.equal(f.time.handles.filter(item => !item.cleared).length, 0);
+});
+
+test('unavailable autocomplete is distinct from no match and cannot set a model', async t => {
+  const f = fixture(); t.after(() => f.service.close()); await admit(f); sessionApi(f);
+  const api = interactionApi(); let id = 623456789012345679n, writes = 0;
+  const send = (name, patch) => f.service.processInteraction(interaction(String(id++), name, patch), BOT, api);
+  await send('new'); f.context.agents.sessions.setModel = async () => writes++;
+  const data = (value, focused = false) => ({ name: 'model', options: [{ name: 'selection', value, focused }] });
+  const query = async () => { await send('model', { type: 4, data: data('absent', true) }); return api.callbacks.at(-1).body.data.choices; };
+  assert.deepEqual(await query(), []);
+  f.context.models.list = async () => { throw Error('private'); };
+  const [notice] = await query(); assert.match(notice.name, /unavailable/);
+  f.context.models.list = () => new Promise(() => {});
+  assert.deepEqual(await query(), [notice]);
+  await send('model', { data: data(notice.value) }); assert.equal(writes, 0); assert.match(api.edits.at(-1), /unavailable/);
+});
+
+test('lost private edit remains unconfirmed across restart; duplicate cannot rerun or confirm it', async t => {
+  let f = fixture(); await admit(f); sessionApi(f); const api = interactionApi();
+  const cmd = interaction('623456789012345679', 'new');
+  await assert.rejects(f.service.processInteraction(cmd, BOT, { ...api, interactionEdit: async () => { throw Error('expired'); } }), /expired/);
+  const settings = f.settings; await f.service.close(); f = fixture({ settings }); t.after(() => f.service.close());
+  await f.service.processInteraction(cmd, BOT, api); assert.match(api.edits.at(-1), /already handled/);
+  assert.equal((await f.service.publicState()).unconfirmedCommandReplies, 1);
+  assert.doesNotMatch(JSON.stringify(settings.data.get('command-interactions')), /interaction-private|owned-fresh/);
 });

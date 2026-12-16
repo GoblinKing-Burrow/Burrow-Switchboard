@@ -161,7 +161,7 @@ test('Search and outcome statistics cover retained records before pagination and
   const f = mount(t, state); await settle(); assert.equal(cards(f.root).length, 50); assert.match(f.root.textContent, /126 records/);
   assert.match(f.root.textContent, /125 completed · 1 delivered/);
   await click(named(f.root, 'button', 'Load more historical records')); assert.equal(cards(f.root).length, 100); assert.equal(document.activeElement, cards(f.root)[50]);
-  f.mounted.update({ filters: { search: 'Needle', category: 'outbound' } }); assert.match(f.root.textContent, /1 records/); assert.match(f.root.textContent, /1 delivered/);
+  f.mounted.update({ filters: { search: 'Needle', category: 'outbound' } }); assert.match(f.root.textContent, /1 record(?!s)/); assert.match(f.root.textContent, /1 delivered/);
   f.mounted.update({ filters: { search: 'Needle', participantId: 'one' } }); assert.match(f.root.textContent, /0 records/); assert.match(f.root.textContent, /No matching records/);
   assert.doesNotMatch(named(f.root, 'section', 'Switchboard work details').textContent, /Needle/);
   f.mounted.update({ filters: { search: 'session-1', category: 'inbound' } }); assert.match(f.root.textContent, /125 records/);
@@ -330,4 +330,19 @@ for (const empty of [true, false]) test(`Room context policy is separate from Ar
   assert.equal(notes.length, 1);
   assert.match(notes[0].textContent, /Storage limits can shorten that window.*not a room transcript.*can’t recover passive messages/);
   assert.ok(byTag(pane, 'p').some(node => node !== notes[0] && /older history may be missing/i.test(node.textContent)));
+});
+
+test('Archive searches the retained snapshot with the full suffix beyond 500 units', async t => {
+  const prefix = 'a'.repeat(499) + '🌱';
+  const state = snapshot();
+  state.records[0].error = prefix + 'X';
+  state.records[1].error = prefix + 'Y';
+  state.coverage.truncated = true;
+  const f = mount(t, state); await settle();
+  assert.equal(f.header().searchMaxLength, undefined);
+  f.mounted.update({ filters: { search: prefix + 'Y' } });
+  assert.equal(cards(f.root).length, 1);
+  assert.match(f.root.textContent, /1 delivered/);
+  assert.match(f.root.textContent, /Older archive records removed by retention/);
+  assert.equal(f.requests.length, 1);
 });

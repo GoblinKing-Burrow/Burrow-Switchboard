@@ -204,7 +204,7 @@ export function mountSettings({ section, primary, overflow = null, agents = [], 
     try {
       const result = normalize(await request(api, controller, path, init));
       if (!mounted) return false;
-      applyState(result); after?.(result); feedback = success; return true;
+      applyState(result); after?.(result); feedback = typeof success === 'function' ? success(result) : success; return true;
     } catch (error) {
       if (mounted && !controller.signal.aborted) {
         failed = message(error, 'The change could not be saved. Your edits are still here.');
@@ -369,6 +369,7 @@ export function mountSettings({ section, primary, overflow = null, agents = [], 
   }
   function accessSections(state) {
     const parts = [];
+    if (section === 'pending-admissions') parts.push(el('p', { className: 'settings-help', text: 'Up to 100 pending chat requests are kept. New requests can displace earlier ones.' + (state.transportType === 'discord' ? ' Discovery keeps up to 250 observed servers.' : '') + ' Older requests can reappear with new activity. Approved access is separate.' }));
     if (!state.agentId && state.mappings.some(item => item.agentId)) parts.push(el('p', { className: 'settings-help', text: 'Existing chats keep their own assignments. Choose who answers when allowing a new chat.' }));
     if (section === 'pending-admissions' && state.pending.length) parts.push(el('section', { className: 'settings-group', 'aria-label': 'Waiting for approval' }, el('h3', { text: 'Waiting for approval' }), el('div', { className: 'settings-stack' }, ...state.pending.map(item => pendingRow(item, state)))));
     if (state.transportType === 'discord') {
@@ -389,15 +390,27 @@ export function mountSettings({ section, primary, overflow = null, agents = [], 
     if (!editor) editor = botDraft();
     if (editor.orphaned) { panel.replaceChildren(el('h2', { text: 'This item was removed', tabindex: '-1', 'data-focus': 'editor-heading' }), el('p', { className: 'settings-request-error', role: 'alert', text: 'Your unsaved edits cannot be applied because the original bot or chat no longer exists.' }), button('Discard edits', discardDraft)); return; }
     const state = aggregate.connections.find(item => item.id === editor.connectionId);
+    if (state?.removalPending) {
+      panel.replaceChildren(el('h2', { tabindex: '-1', 'data-focus': 'editor-heading', text: state.name }),
+        el('p', { role: 'status', text: state.removalPhase === 'protected' ? 'Removal pending. This bot is stopped. Unresolved deliveries or commands are protected; retrying will not discard them.' : 'Removal pending. This bot is stopped. Retry to finish cleanup.' }),
+        button('Retry removal', () => void removeBot(state)));
+      return;
+    }
     if (editor.kind === 'chat') { panel.replaceChildren(...renderChatForm(state, state.mappings.find(item => item.id === editor.id))); return; }
     panel.replaceChildren(el('h2', { tabindex: '-1', 'data-focus': 'editor-heading', text: editor.kind === 'new' ? 'Add bot' : state.name }), renderBotForm(state));
     if (state) {
       if (state.agentId && !enabledAgent(state.agentId)) panel.append(el('p', { className: 'settings-request-error', role: 'alert', text: `${agentName(state.agentId)} is unavailable. Custom chat assignments are unchanged.` }));
+      if (state.unconfirmedCommandReplies) panel.append(el('p', { className: 'settings-help', text: `Private command replies not confirmed in recent history: ${state.unconfirmedCommandReplies}. Check the session before repeating a command. Replies are not resent.` }));
       if (state.transport.error) panel.append(el('p', { className: 'settings-request-error', role: 'alert', text: message(new Error(state.transport.error), 'Connection problem.') }));
       panel.append(el('details', { className: 'settings-disclosure' }, el('summary', { text: 'Remove bot or clear token' }), el('div', { className: 'settings-danger-actions' },
         button('Clear saved token', () => destructive(state => ({ title: 'Clear saved token?', message: `Clear the token for “${state.name}”? This stops new messages, but keeps its chats and assignments.`, confirmLabel: 'Clear token', tone: 'danger' }), state => void mutate(`${pathFor(state)}/token/clear`, { method: 'POST' }, 'Token cleared. Chats and assignments kept.', { after: () => { editor = botDraft(connection()); } }), state.id), { className: 'danger', ...(!state.tokenConfigured ? { disabled: 'disabled' } : {}) }),
-        button('Remove bot', () => destructive(state => ({ title: 'Remove bot?', message: `Remove “${state.name}” and its Switchboard token, access and routing settings? This does not delete Telegram/Discord chats or Burrow conversations. Other bots are not affected.`, confirmLabel: 'Remove bot', tone: 'danger' }), state => void mutate(pathFor(state), { method: 'DELETE' }, `${state.name} removed.`, { after: () => { editor = botDraft(); } }), state.id), { className: 'danger' }))));
+        button('Remove bot', () => destructive(state => ({ title: 'Remove bot?', message: `Remove “${state.name}” and its Switchboard token, access and routing settings? This does not delete Telegram/Discord chats or Burrow conversations. Other bots are not affected.`, confirmLabel: 'Remove bot', tone: 'danger' }), state => void removeBot(state), state.id), { className: 'danger' }))));
     }
+  }
+  function removeBot(state) {
+    const pending = result => result.connections.find(item => item.id === state.id && item.removalPending);
+    return mutate(pathFor(state), { method: 'DELETE' }, result => pending(result) ? `${state.name}: removal pending.` : `${state.name} removed.`,
+      { after: result => { editor = botDraft(pending(result)); } });
   }
   function renderInventory() {
     setEntitySelector({
