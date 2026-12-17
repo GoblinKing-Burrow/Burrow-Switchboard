@@ -79,6 +79,12 @@ class FakeNode {
     assert.equal(selector, '[data-focus]', `Unsupported fixture selector: ${selector}`);
     return descendants(this).slice(1).filter(node => node.getAttribute('data-focus') !== null);
   }
+  closest(selector) {
+    for (let node = this; node; node = node.parentNode) {
+      if (node.className.split(' ').includes(selector.slice(1))) return node;
+    }
+    return null;
+  }
   focus() { document.activeElement = this; }
   remove() {
     if (!this.parentNode) return;
@@ -165,6 +171,8 @@ function setup(t, { section = 'configuration', initial = config(), overflow = fa
   const root = new FakeNode('div');
   const primary = new FakeNode('div');
   const overflowRoot = new FakeNode('div');
+  primary.className = 'settings-prototype-configuration';
+  overflowRoot.className = 'settings-prototype-overflow';
   root.append(primary, overflowRoot);
   const region = node => ({ replace: value => node.replaceChildren(...(Array.isArray(value) ? value : [value])) });
   const api = async (path, init = {}) => {
@@ -177,17 +185,8 @@ function setup(t, { section = 'configuration', initial = config(), overflow = fa
   // simulate a host decision only when navigate is called. Provider behavior is
   // tested in Burrow-UI, not inferred from this fake.
   const host = {
-    selector: null, draft: null, snapshots: [], confirmations: [], navigations: [],
+    draft: null, snapshots: [], confirmations: [], navigations: [],
     decisions: [], confirmDecisions: [], disposed: false,
-    setEntitySelector(value) {
-      host.selector = value;
-      overflowRoot.replaceChildren();
-      if (!value) return;
-      for (const item of value.items) {
-        const node = new FakeNode('button', item.label); node.setAttribute('aria-label', `Manage ${item.label}`); node.setAttribute('aria-pressed', String(value.selectedId === item.id)); node.disabled = item.disabled === true; node.addEventListener('click', () => value.onSelect(item.id)); overflowRoot.append(node);
-      }
-      if (value.onAdd) { const node = new FakeNode('button', value.addLabel); node.addEventListener('click', value.onAdd); overflowRoot.append(node); }
-    },
     navigateSection(sectionId, beforeNavigate) { host.navigate(() => { beforeNavigate?.(); host.sectionDestination = sectionId; cleanup?.(); section = sectionId; cleanup = mount(section); }); },
     setDraft(snapshot) {
       if (host.disposed) return;
@@ -213,7 +212,7 @@ function setup(t, { section = 'configuration', initial = config(), overflow = fa
       });
     },
   };
-  const methods = Object.fromEntries(['confirm', 'navigate', 'setDraft', 'setEntitySelector', 'navigateSection'].filter(key => hostMethods === true || (Array.isArray(hostMethods) && hostMethods.includes(key))).map(key => [key, host[key]]));
+  const methods = Object.fromEntries(['confirm', 'navigate', 'setDraft', 'navigateSection'].filter(key => hostMethods === true || (Array.isArray(hostMethods) && hostMethods.includes(key))).map(key => [key, host[key]]));
   const mount = nextSection => mountSettings({ section: nextSection, primary: region(primary), ...(overflow ? { overflow: region(overflowRoot) } : {}), agents: availableAgents, api, ...methods });
   let cleanup = mount(section);
   const goSection = async nextSection => {
@@ -226,6 +225,8 @@ function setup(t, { section = 'configuration', initial = config(), overflow = fa
   t.after(unmount);
   return { root, primary, overflowRoot, calls, host, unmount, goSection, state: () => state, setState: next => { state = next; } };
 }
+const inventoryButtons = fixture => byClass(fixture.root, 'memory-connection-select');
+const selectedBot = fixture => inventoryButtons(fixture).find(node => node.getAttribute('aria-pressed') === 'true');
 const chooseBot = async (fixture, name) => click(named(fixture.root, 'button', `Manage ${name}`));
 const openBot = async (fixture, name = 'Primary') => { await fixture.goSection('configuration'); await chooseBot(fixture, name); form(fixture.primary, 'Edit bot'); };
 const row = (root, name) => named(root, 'article', name);
@@ -259,17 +260,18 @@ test.beforeEach(() => { globalThis.document = makeDocument(); globalThis.confirm
 test.afterEach(() => { delete globalThis.document; delete globalThis.confirm; delete globalThis.alert; delete globalThis.prompt; });
 
 for (const overflow of [false, true]) {
-  test(`Three workspaces use the host bot selector (${overflow ? 'overflow' : 'primary'})`, async t => {
+  test(`Three workspaces use the native bot inventory (${overflow ? 'overflow' : 'primary'})`, async t => {
     assert.deepEqual(settingsSections, [
-      { id: 'configuration', label: 'Configuration', layout: 'form' },
-      { id: 'pending-admissions', label: 'Pending admissions', layout: 'form' },
-      { id: 'chat-mappings', label: 'Chat mappings', layout: 'form' },
+      { id: 'configuration', label: 'Configuration', layout: 'form-inventory' },
+      { id: 'pending-admissions', label: 'Pending admissions', layout: 'form-inventory' },
+      { id: 'chat-mappings', label: 'Chat mappings', layout: 'form-inventory' },
     ]);
     const f = setup(t, { overflow }); await settle(); await openBot(f);
-    assert.equal(f.host.selector.label, 'Bot connections');
-    assert.equal(f.host.selector.items.length, 2);
-    assert.equal(f.host.selector.selectedId, 'default');
-    assert.equal(byClass(f.primary, 'memory-connection-list').length, 0);
+    const inventory = named(f.root, 'section', 'Bot connections');
+    assert.equal(inventory.parentNode, overflow ? f.overflowRoot : f.primary);
+    assert.equal(inventoryButtons(f).length, 2);
+    assert.equal(selectedBot(f).getAttribute('data-focus'), 'bot:default');
+    assert.ok(byTag(inventory, 'button').every(node => node.type === 'button'));
     assert.ok(form(f.primary, 'Edit bot'));
     assert.equal(byAttr(f.primary, 'article', 'aria-label', 'Primary Council'), undefined);
     assert.equal(byAttr(f.primary, 'article', 'aria-label', 'Request from Primary Rob'), undefined);
@@ -285,12 +287,10 @@ for (const overflow of [false, true]) {
     assert.match(f.primary.textContent, /Alerts Council/);
     assert.doesNotMatch(f.primary.textContent, /Primary Council/);
     assert.equal(writes(f.calls).length, 0);
-    assert.equal(byTag(f.root, 'style').length, 0);
     const signal = f.calls.at(-1).init.signal;
     f.unmount();
     assert.equal(signal.aborted, true);
     assert.equal(f.host.draft, null);
-    assert.equal(f.host.selector, null);
     assert.equal(f.primary.childNodes.length, 0);
   });
 }
@@ -367,7 +367,7 @@ for (const transport of ['telegram', 'discord']) {
 test('An explicit empty connections array stays empty even when legacy top-level fields exist', async t => {
   const initial = { ...connection('default', 'Legacy ghost'), connections: [], coreAgentTurns: { available: true } };
   const f = setup(t, { initial }); await settle();
-  assert.equal(f.host.selector.items.length, 0);
+  assert.equal(inventoryButtons(f).length, 0);
   assert.ok(form(f.primary, 'Add bot'));
   assert.equal(byAttr(f.root, 'button', 'aria-label', 'Manage Legacy ghost'), undefined);
   assert.doesNotMatch(f.root.textContent, /@switchboard_bot/);
@@ -1066,7 +1066,7 @@ test('Unavailable explicit chat assignments are labeled unavailable in the mappi
   for (const [agentId, agentLabel] of [['sleepy', 'Sleepy'], ['missing-goblin', 'missing-goblin']]) {
     const initial = config(); initial.connections[0].mappings[0].agentId = agentId;
     const f = setup(t, { section: 'chat-mappings', initial }); await settle(); await chooseBot(f, 'Primary');
-    assert.equal(f.host.selector.items.find(item => item.id === 'default').label, 'Primary');
+    assert.equal(named(f.root, 'button', 'Manage Primary').getAttribute('data-focus'), 'bot:default');
     assert.ok(row(f.root, 'Primary Council').textContent.includes(`${agentLabel} is unavailable`));
     assert.ok(!row(f.root, 'Primary Council').textContent.includes(`${agentLabel} answers`));
     assert.equal(writes(f.calls).length, 0);
@@ -1173,8 +1173,8 @@ test('Discord generated chat shows paused server access without confusing its cu
 });
 
 test('Every missing host guard method produces an honest blocker, not an unguarded editor', async t => {
-  for (const missing of ['confirm', 'navigate', 'setDraft', 'setEntitySelector', 'navigateSection']) {
-    const f = setup(t, { overflow: true, hostMethods: ['confirm', 'navigate', 'setDraft', 'setEntitySelector', 'navigateSection'].filter(key => key !== missing) });
+  for (const missing of ['confirm', 'navigate', 'setDraft', 'navigateSection']) {
+    const f = setup(t, { overflow: true, hostMethods: ['confirm', 'navigate', 'setDraft', 'navigateSection'].filter(key => key !== missing) });
     await settle();
     assert.match(f.primary.textContent, /Switchboard settings unavailable/);
     assert.match(need(byAttr(f.primary, 'p', 'role', 'alert'), 'host incompatibility alert').textContent, /updated Burrow Settings host/i);
@@ -1279,7 +1279,7 @@ test('Zero agents and zero bots still offer a safe validated Add form and cannot
   const empty = setup(t, { initial: { connections: [], coreAgentTurns: { available: true } }, availableAgents: [] });
   await settle();
   const add = form(empty.primary, 'Add bot');
-  assert.equal(empty.host.selector.items.length, 0);
+  assert.equal(inventoryButtons(empty).length, 0);
   const choices = named(add, 'select', 'Who answers new chats');
   assert.deepEqual(choices.children.map(option => option.value), ['']);
   assert.equal(await empty.host.draft.save(), true, 'unchanged blank draft is a no-op');
@@ -1597,7 +1597,7 @@ for (const target of ['typing in name', 'focusing editor select', 'focusing pend
       await click(refresh);
       assert.equal(reads, 2);
       assert.equal(refresh.textContent, 'Refreshing…');
-      assert.equal(refresh.disabled, true);
+      assert.equal(refresh.getAttribute('aria-disabled'), 'true');
       active.focus();
       if (target === 'typing in name') await setValue(active, 'Local draft', 'input');
       if (outcome === 'success') resolveRefresh(fresh); else rejectRefresh(Error('offline'));
@@ -1909,13 +1909,30 @@ test('Cancel remains guarded after a failed chat edit is abandoned by selecting 
   assert.match(row(f.primary, 'Primary Council').textContent, /Hatchet answers/);
 });
 
-test('Native host selector keeps long bot inventories navigable without changing the editor save scope', async t => {
+test('Refresh keeps the focused bot and both pane scroll positions when data changes', async t => {
+  const f = setupAutoRefresh(t, { overflow: true });
+  await settle();
+  const bot = named(f.overflowRoot, 'button', 'Manage Primary');
+  bot.focus();
+  f.overflowRoot.scrollTop = 320;
+  f.primary.scrollTop = 80;
+  f.state().connections[0].name = 'Renamed';
+  f.tick();
+  await settle();
+  const renamed = named(f.overflowRoot, 'button', 'Manage Renamed');
+  assert.equal(document.activeElement, renamed);
+  assert.equal(renamed.getAttribute('aria-pressed'), 'true');
+  assert.equal(f.overflowRoot.scrollTop, 320);
+  assert.equal(f.primary.scrollTop, 80);
+});
+
+test('Native bot inventory keeps long bot inventories navigable without changing the editor save scope', async t => {
   const connections = Array.from({ length: 17 }, (_, index) => connection(`bot-${index}`, `Bot ${index + 1}`, { pending: [], mappings: [] }));
   const f = setup(t, { overflow: true, initial: { connections, coreAgentTurns: { available: true } } });
   await settle();
-  assert.ok(settingsSections.every(section => section.layout === 'form'));
-  assert.equal(f.host.selector.items.length, 17);
-  assert.deepEqual(f.host.selector.items.map(item => item.id), connections.map(item => item.id));
+  assert.ok(settingsSections.every(section => section.layout === 'form-inventory'));
+  assert.equal(inventoryButtons(f).length, 17);
+  assert.deepEqual(inventoryButtons(f).map(node => node.getAttribute('data-focus')), connections.map(item => `bot:${item.id}`));
   assert.equal(byClass(f.primary, 'memory-connection').length, 0);
   assert.equal(byTag(f.overflowRoot, 'input').length, 0);
   assert.equal(byTag(f.overflowRoot, 'select').length, 0);
@@ -1924,7 +1941,7 @@ test('Native host selector keeps long bot inventories navigable without changing
   await chooseBot(f, 'Bot 1');
   assert.equal(input(form(f.primary, 'Edit bot'), 'switchboard-name').value, 'Bot 1');
   assert.equal(writes(f.calls).length, 0, 'inventory navigation never mutates a bot');
-  await click(button(f.overflowRoot, 'Add bot'));
+  await click(button(f.root, 'Add bot'));
   assert.equal(input(form(f.primary, 'Add bot'), 'switchboard-name').value, '');
 });
 
@@ -1980,7 +1997,7 @@ test('Bot and chat footers use shared wrapping actions, including autosave retry
     assert.deepEqual(byTag(actions[0], 'button').map(node => node.textContent), labels);
     for (const control of byTag(actions[0], 'button')) assert.equal(control.getAttribute('style'), null);
   };
-  await settle(); await click(button(f.overflowRoot, 'Add bot'));
+  await settle(); await click(button(f.root, 'Add bot'));
   checkFooter(form(f.primary, 'Add bot'), ['Cancel', 'Connect bot']);
   await chooseBot(f, 'Primary');
   checkFooter(form(f.primary, 'Edit bot'), ['Cancel', 'Save bot']);
@@ -2027,15 +2044,15 @@ test('Automatic mapping refresh preserves selected text until selection is relea
   assert.match(row(f.primary, 'Primary Council').textContent, /Paused/);
 });
 
-test('Host Add bot from Chat mappings navigates to Configuration and preserves a guarded creation draft', async t => {
+test('Add bot from Chat mappings navigates to Configuration and preserves a guarded creation draft', async t => {
   const f = setup(t, { section: 'chat-mappings' }); await settle(); await chooseBot(f, 'Alerts');
-  assert.equal(f.host.selector.selectedId, 'alerts');
+  assert.equal(selectedBot(f).getAttribute('data-focus'), 'bot:alerts');
   await f.goSection('pending-admissions');
   assert.ok(requestRow(f.primary, 'Alerts Rob'));
-  await click(button(f.overflowRoot, 'Add bot'));
+  await click(button(f.root, 'Add bot'));
   assert.equal(f.host.sectionDestination, 'configuration');
   assert.ok(form(f.primary, 'Add bot'));
-  assert.equal(f.host.selector.selectedId, '');
+  assert.equal(selectedBot(f), undefined);
   await setValue(input(f.primary, 'switchboard-name'), 'Unsaved new bot', 'input');
   f.host.decisions.push('stay'); await f.goSection('chat-mappings');
   assert.equal(input(f.primary, 'switchboard-name').value, 'Unsaved new bot');

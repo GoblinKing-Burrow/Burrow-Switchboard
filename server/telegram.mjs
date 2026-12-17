@@ -1,3 +1,4 @@
+import { observe } from './telemetry.mjs';
 import { waitForTransport } from './transport-wait.mjs';
 import { createHash } from 'node:crypto';
 import { imageType, readOutputImages, outputAttachmentError, validateOutputImage } from './images.mjs';
@@ -523,7 +524,7 @@ export function createTelegramConnection({ context, connectionId = 'default', fe
     signal.throwIfAborted();
     let accepted;
     try {
-      const submit = () => context.agents.turns.submit(submission);
+      const submit = () => observe(context, 'dispatch', async () => context.agents.turns.submit(submission));
       accepted = priorUncertainAttempt ? await waitForTransport(signal, submit) : await submit();
     } catch (error) {
       const code = !priorUncertainAttempt && coreInputFailure(error);
@@ -662,9 +663,9 @@ export function createTelegramConnection({ context, connectionId = 'default', fe
       const deadline = AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]);
       let posted;
       try {
-        posted = await waitForTransport(deadline, () => api[part.image ? 'sendImage' : 'sendMessage']({
+        posted = await waitForTransport(deadline, () => observe(context, 'deliver', async () => api[part.image ? 'sendImage' : 'sendMessage']({
           chatId: item.chatId, topicId: item.topicId, ...part, replyToMessageId: prefix === 0 ? item.telegramMessageId : null, signal: deadline,
-        }));
+        })));
         if (api[BOT_API] && !Number.isSafeInteger(posted?.message_id)) throw new Error('telegram_response_invalid');
       } catch (error) {
         signal.throwIfAborted(); // leave write-ahead intact, even for a late response
@@ -842,7 +843,7 @@ export function createTelegramConnection({ context, connectionId = 'default', fe
         let state = await transport();
         let bot = state.bot;
         if (!bot) {
-          const identity = await api.getMe({ signal });
+          const identity = await observe(context, 'connect', async () => api.getMe({ signal }));
           if (!(await currentPoll(generation, token))) continue;
           bot = { id: String(identity.id), username: identity.username || null, displayName: [identity.first_name, identity.last_name].filter(Boolean).join(' ') || null };
           state = { ...state, bot };

@@ -1,7 +1,7 @@
 export const settingsSections = Object.freeze([
-  { id: 'configuration', label: 'Configuration', layout: 'form' },
-  { id: 'pending-admissions', label: 'Pending admissions', layout: 'form' },
-  { id: 'chat-mappings', label: 'Chat mappings', layout: 'form' },
+  { id: 'configuration', label: 'Configuration', layout: 'form-inventory' },
+  { id: 'pending-admissions', label: 'Pending admissions', layout: 'form-inventory' },
+  { id: 'chat-mappings', label: 'Chat mappings', layout: 'form-inventory' },
 ]);
 
 let selectedConnectionId = 'default';
@@ -58,23 +58,20 @@ function normalize(value = {}) {
 }
 function request(api, controller, path, init = {}) { return api(path, { ...init, signal: controller.signal, headers: { ...(init.body ? { 'content-type': 'application/json' } : {}), ...(init.headers || {}) } }); }
 
-// Presentation is the host's Settings API, not a second design system. See
-// Burrow-UI/docs/MOD_SETTINGS_UI_API.md and native Agents Settings.
-// The host owns the horizontal bot selector and subsection navigation; each
-// workspace keeps its own complete scope in the native left form track.
-export function mountSettings({ section, primary, overflow = null, agents = [], api, confirm, navigate, setDraft, setEntitySelector, navigateSection }) {
+export function mountSettings({ section, primary, overflow = null, agents = [], api, confirm, navigate, setDraft, navigateSection }) {
   if (section === 'bots') section = 'configuration';
   if (!settingsSections.some(item => item.id === section)) return;
   const startNew = section === 'configuration' && createOnConfiguration;
   if (section === 'configuration') createOnConfiguration = false;
   const panel = el('section', { className: 'setting-section', 'aria-label': 'Switchboard bots' });
-  const inventory = el('div', { className: overflow ? 'settings-overflow-content memory-saved' : '', 'aria-label': 'Your bots' });
-  primary.replace(panel);
-  if (![confirm, navigate, setDraft, setEntitySelector, navigateSection].every(value => typeof value === 'function')) {
+  const inventory = el('section', { className: 'settings-overflow-content memory-saved', 'aria-label': 'Bot connections' });
+  if (![confirm, navigate, setDraft, navigateSection].every(value => typeof value === 'function')) {
+    primary.replace(panel);
     panel.append(el('h2', { text: 'Switchboard settings unavailable' }), el('p', { className: 'settings-request-error', role: 'alert', text: 'This Switchboard editor needs the updated Burrow Settings host. Update Burrow UI and Switchboard together. Existing bots continue running.' }));
     return () => panel.remove();
   }
-  if (overflow) overflow.replace([]);
+  primary.replace(overflow ? panel : [inventory, panel]);
+  if (overflow) overflow.replace(inventory);
   const controller = new AbortController();
   let mounted = true, loading = false, busy = false, confirming = false, aggregate = null, editor = null;
   let feedback = '', failed = '', stateRevision = 0, editRevision = 0, saveControl = null, dirtyControl = null, currentForm = null;
@@ -125,7 +122,7 @@ export function mountSettings({ section, primary, overflow = null, agents = [], 
     transition(() => { selectedConnectionId = id; if (section === 'configuration') editor = botDraft(connection()); });
   }
   function cancelEdit() { transition(() => { editor = botDraft(connection()); }); }
-  function focus(key) { [...panel.querySelectorAll('[data-focus]'), ...inventory.querySelectorAll('[data-focus]')].find(node => node.getAttribute('data-focus') === key)?.focus(); }
+  function focus(key, options) { [...panel.querySelectorAll('[data-focus]'), ...inventory.querySelectorAll('[data-focus]')].find(node => node.getAttribute('data-focus') === key)?.focus(options); }
   function button(text, handler, attrs = {}) {
     const node = el('button', { type: 'button', className: 'secondary', text, ...attrs }); node.disabled = busy || confirming || Object.hasOwn(attrs, 'disabled');
     node.addEventListener('click', () => { if (mounted && !busy && !confirming) handler(); }); return node;
@@ -196,7 +193,11 @@ export function mountSettings({ section, primary, overflow = null, agents = [], 
     } finally { loading = false; if (mounted && !deferredForInteraction && (changed || (!quiet && editRevision === editAtStart))) render(); else if (mounted) updateRefresh(); }
   }
   function updateRefresh() {
-    for (const node of [...panel.querySelectorAll('[data-focus]'), ...inventory.querySelectorAll('[data-focus]')]) if (node.getAttribute('data-focus') === 'refresh') { node.textContent = loading ? 'Refreshing…' : 'Refresh'; node.disabled = loading || busy || confirming; }
+    const refresh = [...panel.querySelectorAll('[data-focus]')].find(node => node.getAttribute('data-focus') === 'refresh');
+    if (!refresh) return;
+    refresh.textContent = loading ? 'Refreshing…' : 'Refresh';
+    refresh.setAttribute('aria-disabled', String(loading || busy || confirming));
+    refresh.disabled = busy || confirming;
   }
   async function mutate(path, init, success, { after, onFailure, focusKey = 'editor-heading' } = {}) {
     if (busy || !mounted || editor?.orphaned) return false;
@@ -413,18 +414,24 @@ export function mountSettings({ section, primary, overflow = null, agents = [], 
       { after: result => { editor = botDraft(pending(result)); } });
   }
   function renderInventory() {
-    setEntitySelector({
-      label: 'Bot connections',
-      items: aggregate.connections.map(state => ({ id: state.id, label: state.name, disabled: busy || confirming })),
-      selectedId: editor?.kind === 'new' ? '' : selectedConnectionId,
-      onSelect: id => selectBot(id),
-      addLabel: 'Add bot',
-      onAdd: () => {
-        if (!mounted || busy || confirming) return;
-        if (section === 'configuration') transition(() => { editor = botDraft(); });
-        else navigateSection('configuration', () => { if (mounted) createOnConfiguration = true; });
-      },
-    });
+    const add = button('Add bot', () => {
+      if (section === 'configuration') transition(() => { editor = botDraft(); });
+      else navigateSection('configuration', () => { if (mounted) createOnConfiguration = true; });
+    }, { 'data-focus': 'add-bot' });
+    const list = el('div', { className: 'memory-connection-list' });
+    for (const state of aggregate.connections) {
+      const selected = editor?.kind !== 'new' && selectedConnectionId === state.id;
+      const select = button('', () => selectBot(state.id), {
+        className: 'memory-connection-select',
+        'aria-label': `Manage ${state.name}`,
+        'aria-pressed': String(selected),
+        'data-focus': `bot:${state.id}`,
+      });
+      select.append(el('strong', { text: state.name }), el('small', { text: transportName(state.transportType) }));
+      list.append(el('div', { className: `memory-connection settings-inventory-card grouped${selected ? ' active' : ''}` }, select));
+    }
+    if (!aggregate.connections.length) list.append(el('p', { className: 'settings-empty', text: 'No bots connected.' }));
+    inventory.replaceChildren(el('div', { className: 'setting-actions' }, add), list);
   }
   function renderWorkspace() {
     if (editor?.orphaned) { renderEditor(); return; }
@@ -444,19 +451,25 @@ export function mountSettings({ section, primary, overflow = null, agents = [], 
     saveControl = dirtyControl = currentForm = null;
     if (!aggregate) { panel.replaceChildren(el('h2', { text: settingsSections.find(item => item.id === section).label }), ...(failed ? [feedbackNode(), button('Retry', () => void load())] : [el('p', { className: 'settings-empty', role: 'status', text: 'Loading bots…' })])); publish(); return; }
     const focused = document.activeElement?.getAttribute?.('data-focus');
+    const scrollPositions = [
+      inventory.closest('.settings-prototype-overflow'),
+      panel.closest('.settings-prototype-configuration'),
+    ].filter(Boolean).map(pane => [pane, pane.scrollTop]);
     renderWorkspace();
     renderInventory();
     const refresh = button(loading ? 'Refreshing…' : 'Refresh', () => void load(), { 'data-focus': 'refresh' });
-    refresh.disabled = loading || busy || confirming;
+    refresh.setAttribute('aria-disabled', String(loading || busy || confirming));
     const [heading, ...contents] = [...panel.children];
     panel.replaceChildren(heading, el('div', { className: 'setting-actions memory-connection-actions' }, refresh), ...contents);
     if (section !== 'configuration' && feedbackNode()) panel.append(feedbackNode());
-    publish(); if (focused) focus(focused);
+    publish();
+    if (focused) focus(focused, { preventScroll: true });
+    for (const [pane, scrollTop] of scrollPositions) pane.scrollTop = scrollTop;
   }
   const timer = setInterval(() => { if (mounted && !busy && !loading && !document.hidden && !interacting()) void load({ quiet: true }); }, 10_000);
   timer.unref?.();
   void load({ initial: true });
-  return () => { mounted = false; controller.abort(); clearInterval(timer); setDraft(null); setEntitySelector(null); editor = null; pendingAgents.clear(); panel.remove(); inventory.remove(); };
+  return () => { mounted = false; controller.abort(); clearInterval(timer); setDraft(null); editor = null; pendingAgents.clear(); panel.remove(); inventory.remove(); };
 }
 
 

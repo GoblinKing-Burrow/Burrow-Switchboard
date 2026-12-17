@@ -1,3 +1,4 @@
+import { observe } from './telemetry.mjs';
 import { waitForTransport } from './transport-wait.mjs';
 import { createHash } from 'node:crypto';
 import { readOutputImages, outputAttachmentError, validateOutputImage, OUTPUT_IMAGE_LIMITS } from './images.mjs';
@@ -418,7 +419,7 @@ export function createDiscordConnection(options = {}) {
     let accepted;
     try {
       // The write-ahead input contains immutable data URLs, never expiring CDN URLs.
-      accepted = await context.agents.turns.submit(structuredClone(item.submission));
+      accepted = await observe(context, 'dispatch', async () => context.agents.turns.submit(structuredClone(item.submission)));
       if (typeof accepted?.turn?.id !== 'string' || !accepted.turn.id || bytes(accepted.turn.id) > 512) throw new Error('discord_response_invalid');
     } catch (error) {
       const failures = new Map(Object.entries({
@@ -454,7 +455,7 @@ export function createDiscordConnection(options = {}) {
           const signal = AbortSignal.any([abort.signal, guildSignal(message.guild_id)]);
           // A failed advisory reply must not force gateway replay or block later events.
           try {
-            await api.sendMessage({ channelId: message.channel_id, text: MAPPING_FULL_NOTICE, replyToMessageId: message.id, nonce: hash(`capacity:${connectionId}:${message.id}`), signal });
+            await observe(context, 'deliver', async () => api.sendMessage({ channelId: message.channel_id, text: MAPPING_FULL_NOTICE, replyToMessageId: message.id, nonce: hash(`capacity:${connectionId}:${message.id}`), signal }));
           } catch {}
         }
       }
@@ -512,8 +513,8 @@ export function createDiscordConnection(options = {}) {
       await replace({ ...base, status: 'failed', error: 'discord_message_too_large' });
       try {
         const api = await messageApi();
-        if (api && valid(gen) && await mappingFor(base)) await api.sendMessage({ channelId: message.channel_id, replyToMessageId: message.id,
-          text: 'This message exceeds Switchboard’s 8,000 UTF-16-unit text limit. Nothing was submitted. Send a shorter message.', retryRateLimit: false, signal: abort.signal });
+        if (api && valid(gen) && await mappingFor(base)) await observe(context, 'deliver', async () => api.sendMessage({ channelId: message.channel_id, replyToMessageId: message.id,
+          text: 'This message exceeds Switchboard’s 8,000 UTF-16-unit text limit. Nothing was submitted. Send a shorter message.', retryRateLimit: false, signal: abort.signal }));
       } catch { /* A failed advisory must not replay the rejected message. */ }
       return;
     }
@@ -551,8 +552,8 @@ export function createDiscordConnection(options = {}) {
       // Admission never committed. This advisory is not an outbound delivery.
       try {
         const api = await messageApi();
-        if (api && await mappingFor(item) && valid(gen)) await api.sendMessage({ channelId: item.channelId, replyToMessageId: message.id,
-          text: 'Switchboard is at capacity. This message wasn’t submitted.', retryRateLimit: false, signal: abort.signal });
+        if (api && await mappingFor(item) && valid(gen)) await observe(context, 'deliver', async () => api.sendMessage({ channelId: item.channelId, replyToMessageId: message.id,
+          text: 'Switchboard is at capacity. This message wasn’t submitted.', retryRateLimit: false, signal: abort.signal }));
       } catch { /* A failed notice must not trigger Gateway replay. */ }
       return;
     }
@@ -787,9 +788,9 @@ export function createDiscordConnection(options = {}) {
       const part = parts[prefix];
       let posted;
       try {
-        posted = await waitForTransport(sendSignal, () => api.sendMessage({ channelId: item.channelId, chatId: item.channelId,
+        posted = await waitForTransport(sendSignal, () => observe(context, 'deliver', async () => api.sendMessage({ channelId: item.channelId, chatId: item.channelId,
           text: part, ...(prefix === 0 && images.length ? { images } : {}), replyToMessageId: prefix === 0 ? item.messageId : null,
-          nonce: hash(`${connectionId}:${item.turnId}:${prefix}`), retryRateLimit: false, signal: sendSignal }));
+          nonce: hash(`${connectionId}:${item.turnId}:${prefix}`), retryRateLimit: false, signal: sendSignal })));
         if (api[REST_API] && !snowflake(posted?.id)) throw new Error('discord_response_invalid');
       } catch (error) {
         if (signal.aborted || !valid(gen)) return; // leave uncertain write-ahead intact
@@ -903,12 +904,12 @@ export function createDiscordConnection(options = {}) {
       const token = await context.secrets.get('discord-bot-token');
       if (!token) throw new Error('discord_token_missing');
       const api = createDiscordApi({ token, fetchImpl });
-      const me = await api.getMe({ signal: abort.signal });
+      const me = await observe(context, 'connect', async () => api.getMe({ signal: abort.signal }));
       if (!await active(gen)) return;
       if (!snowflake(me?.id) || me.bot !== true) throw new Error('discord_response_invalid');
       const saved = await transport();
       if ((saved.boundBotId || saved.bot?.id) && (saved.boundBotId || saved.bot.id) !== me.id) throw new Error('discord_auth_failed');
-      const gateway = await api.getGatewayBot({ signal: abort.signal });
+      const gateway = await observe(context, 'connect', async () => api.getGatewayBot({ signal: abort.signal }));
       if (!await active(gen)) return;
       if (!sessionId && gateway.session_start_limit?.remaining === 0) {
         const reset = Number(gateway.session_start_limit.reset_after);
