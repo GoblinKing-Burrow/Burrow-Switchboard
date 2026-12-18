@@ -1,3 +1,4 @@
+import { sessionLabels } from './session-labels.mjs';
 import { randomUUID } from 'node:crypto';
 import { createArchive } from './archive.mjs';
 import { createRoomHistory } from './room-history.mjs';
@@ -384,6 +385,13 @@ export function createSwitchboardService(options = {}) {
   return Object.freeze({
     start, close,
     publicState: () => serialize(publicState),
+    sessionLabels: () => serialize(async () => {
+      const active = (await registry()).filter(item => !item.removal);
+      const connections = await Promise.all(active.map(async ({id,name}) => ({
+        id, name, transportType: kindFor(id), mappings: await context.settings.get(key(id, 'mappings'), []),
+      })));
+      return sessionLabels({connections});
+    }),
     archiveState: () => serialize(archiveState),
     createConnection: input => serialize(() => create(input)),
     configureConnection: (id, input) => serialize(() => configure(id, input)),
