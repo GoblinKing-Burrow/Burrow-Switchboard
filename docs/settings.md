@@ -2,7 +2,7 @@
 
 Switchboard has three workspaces under **Settings → Switchboard**. The selected bot is shared across them through Burrow's native named-button selector, including its bounded overflow navigation. **Archive → Mods → Switchboard** remains retained historical work and outcomes, not live settings.
 
-- **Configuration**: create a connection or edit its name, default responder, Receive messages and write-only token. One coupled **Save bot** scope; clear-token and removal remain separate confirmed operations.
+- **Configuration**: create a connection or edit its name, default responder, Receive messages and write-only token. One coupled **Save changes** scope; clear-token and removal remain separate confirmed operations.
 - **Pending admissions**: chat requests, request times/IDs, responder selection, Allow/Dismiss and newly observed Discord server admission. Empty queues are explicit.
 - **Chat mappings**: approved chats, topic/channel/thread exceptions, Discord server grants, responder changes, Pause/Resume and scoped removal/revocation.
 
@@ -14,7 +14,7 @@ Configuration is the first/default workspace. A direct legacy `bots` mount alias
 
 ### Bot setup and save scope
 
-Choose Telegram or Discord, a friendly bot name, a bot token, and **Who answers new chats**, then **Connect bot**. Setup links point to Telegram’s BotFather or Discord’s Developer Portal. A new bot starts receiving messages unless **Receive messages** is turned off. Provider validation establishes the bot identity; a provider bot may belong to only one connection.
+Choose Telegram or Discord, a friendly bot name, a bot token, and **Who answers new chats**, then **Save changes**. Setup links point to Telegram’s BotFather or Discord’s Developer Portal. A new bot starts receiving messages unless **Receive messages** is turned off. Provider validation establishes the bot identity; a provider bot may belong to only one connection.
 
 - **Who answers new chats** is the bot default. Chats using that default follow later changes; custom assignments remain unchanged. **Choose when approving a chat** clears the default. Already-approved default-following chats without a responder cannot deliver until a default or custom responder is set.
 - **Receive messages** pauses ingestion and reply reconciliation without deleting credentials or access. It does not cancel Core turns already submitted. It belongs to the complete bot configuration Save scope, not an independent chat operation.
@@ -48,7 +48,7 @@ Failed refreshes retain usable data and expose an error. Older reads cannot over
 
 Configuration retains compact connection status, health and reported connection errors. It no longer contains the removed Status workspace's live delivery list, Core availability details or combined mapping/admission summaries. Do not look for those panels in Archive: Archive remains a terminal-outcome history reader.
 
-Pending requests include their request time and identifiers; **Chat details and removal** includes the mapping, goblin and session IDs. Admission, routing and token actions remain in their own workspaces and retain their current mutation semantics. Unlike the original October UI, responder selection autosaves and Pause/Resume is immediate; this restoration does not silently reintroduce the old coupled responder/Enabled Save.
+Pending requests include their request time and identifiers; **Chat details and removal** includes the mapping, goblin and session IDs. Admission, routing and token actions remain in their own workspaces and retain their current mutation semantics. Changing a chat responder only edits the draft. Use **Save changes** to apply it or **Discard** to restore the saved selection. Pause/Resume remains immediate.
 
 
 **Archive → Mods → Switchboard** contains retained historical work and reply outcomes, not current configuration, admissions or transport health. The native header supports historical bot, category, search and timezone-aware calendar filters; the reader shows safe delivery metadata rather than message bodies or work artifacts. Matching-record statistics are not lifetime totals or unique-conversation counts. History is retained separately from replay buffers and survives bot removal, up to **10,000 records / 8,000,000 bytes across the mod**. Only terminal delivery outcomes are retained; in-flight work is not included. The older 200-record per-connection replay window cannot reconstruct missing history. Truncation and persistence-warning states mean counts cover retained records only.

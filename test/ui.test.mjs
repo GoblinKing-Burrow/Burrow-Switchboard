@@ -321,7 +321,7 @@ test('Edit bot scopes the form save, keeps a blank token, and permits an explici
   edit = form(f.primary, 'Edit bot');
   assert.equal(input(edit, 'switchboard-name').value, 'Alerts renamed');
   assert.equal(f.host.draft.dirty, false);
-  assert.equal(button(edit, 'Save bot').disabled, true);
+  assert.equal(button(edit, 'Save changes').disabled, true);
   await submit(edit); assert.equal(writes(f.calls).length, 1, 'unchanged resubmission makes no write');
   await openBot(f, 'Alerts renamed'); edit = form(f.root, 'Edit bot');
   await setValue(input(edit, 'switchboard-token'), '  replacement-token  ', 'input');
@@ -359,7 +359,7 @@ for (const transport of ['telegram', 'discord']) {
     assert.equal(named(form(f.primary, 'Edit bot'), 'input', 'Receive messages').checked, false);
     assert.equal(named(form(f.primary, 'Edit bot'), 'select', 'Who answers new chats').value, 'smatchet');
     assert.equal(f.host.draft.dirty, false);
-    assert.equal(button(form(f.primary, 'Edit bot'), 'Save bot').disabled, true);
+    assert.equal(button(form(f.primary, 'Edit bot'), 'Save changes').disabled, true);
     assert.doesNotMatch(f.root.textContent, /secret/);
   });
 }
@@ -435,6 +435,7 @@ test('Edit chat saves an explicit override or null for the bot default', async t
   assert.equal(select.value, selectOptionWithText(select, 'bot default').value);
   assert.equal(byText(form(f.primary, 'Edit Primary Council'), 'button', 'Save chat'), undefined);
   await setValue(select, 'smatchet');
+  await submit(form(f.primary, 'Edit Primary Council'));
   assert.deepEqual(body(writes(f.calls)[0]), { agentId: 'smatchet', enabled: true });
   assert.ok(form(f.primary, 'Edit Primary Council'), 'successful chat save keeps the primary editor open');
   assert.equal(f.host.draft.dirty, false);
@@ -443,6 +444,7 @@ test('Edit chat saves an explicit override or null for the bot default', async t
   select = named(f.root, 'select', 'Who answers in Primary Council');
   assert.equal(select.value, 'smatchet');
   await setValue(select, selectOptionWithText(select, 'bot default').value);
+  await submit(form(f.primary, 'Edit Primary Council'));
   assert.deepEqual(body(writes(f.calls)[1]), { agentId: null, enabled: true });
   assert.equal(named(f.root, 'select', 'Who answers in Primary Council').value, '__bot_default__');
   assert.equal(f.host.draft.dirty, false);
@@ -486,7 +488,7 @@ test('Bot draft survives refresh and a failed save; retry uses the preserved val
   assert.equal(input(edit, 'switchboard-name').value, 'Unfinished name');
   assert.equal(input(edit, 'switchboard-token').value, '');
   assert.equal(f.host.draft.dirty, false);
-  assert.equal(button(edit, 'Save bot').disabled, true);
+  assert.equal(button(edit, 'Save changes').disabled, true);
 });
 
 test('A chat-only draft survives refresh and a failed save, then accepts the saved baseline', async t => {
@@ -503,7 +505,8 @@ test('A chat-only draft survives refresh and a failed save, then accepts the sav
   assert.equal(byAttr(f.primary, 'form', 'aria-label', 'Edit bot'), undefined);
   assert.equal(byAttr(f.primary, 'article', 'aria-label', 'Primary Council'), undefined);
   await setValue(named(f.root, 'select', 'Who answers in Primary Council'), 'smatchet');
-  assert.equal(writes(f.calls).length, 1, 'selection immediately attempts the save');
+  await submit(form(f.primary, 'Edit Primary Council'));
+  assert.equal(writes(f.calls).length, 1, 'explicit save attempts one write');
   assert.match(need(byAttr(f.root, 'p', 'role', 'alert'), 'save error').textContent, /disabled/);
   assert.equal(f.host.draft.dirty, true);
   f.state().connections[0].pending.push({ id: 'new', chatTitle: 'New arrival', chatType: 'direct' });
@@ -534,7 +537,7 @@ test('Host guard sees dirty bot/chat scopes; Stay and Discard control editor tra
   assert.equal(f.host.navigations.length, before, 'reselecting the active bot is a no-op');
   await setValue(input(f.root, 'switchboard-name'), 'Draft', 'input');
   assert.equal(f.host.draft.dirty, true);
-  assert.equal(button(form(f.root, 'Edit bot'), 'Save bot').disabled, false);
+  assert.equal(button(form(f.root, 'Edit bot'), 'Save changes').disabled, false);
   f.host.decisions.push('stay'); await chooseBot(f, 'Alerts');
   assert.equal(input(f.root, 'switchboard-name').value, 'Draft');
   assert.deepEqual(f.host.navigations.at(-1), { dirty: true, busy: false });
@@ -549,9 +552,10 @@ test('Host guard sees dirty bot/chat scopes; Stay and Discard control editor tra
   assert.equal(f.host.draft.dirty, false);
   await chooseBot(f, 'Primary'); await f.goSection('chat-mappings'); await changeChat(f.root, 'Primary Council');
   await setValue(named(f.root, 'select', 'Who answers in Primary Council'), 'smatchet');
+  await submit(form(f.primary, 'Edit Primary Council'));
   f.host.decisions.push('stay'); await chooseBot(f, 'Alerts');
   assert.equal(named(f.root, 'select', 'Who answers in Primary Council').value, 'smatchet');
-  assert.equal(writes(f.calls).length, 1, 'the automatic write failed before navigation');
+  assert.equal(writes(f.calls).length, 1, 'the explicit write failed before navigation');
   assert.deepEqual(body(writes(f.calls)[0]), { agentId: 'smatchet', enabled: true });
   f.host.decisions.push('discard'); await chooseBot(f, 'Alerts');
   assert.ok(row(f.primary, 'Alerts Council'));
@@ -564,11 +568,11 @@ test('Reverted edits and host discard publish a clean scope without writing', as
   const f = setup(t); await settle(); await openBot(f);
   const edit = form(f.primary, 'Edit bot');
   const name = input(edit, 'switchboard-name');
-  assert.equal(button(edit, 'Save bot').disabled, true);
+  assert.equal(button(edit, 'Save changes').disabled, true);
   await setValue(name, 'Different', 'input'); assert.equal(f.host.draft.dirty, true);
   await setValue(name, 'Primary', 'input');
   assert.equal(f.host.draft.dirty, false);
-  assert.equal(button(edit, 'Save bot').disabled, true);
+  assert.equal(button(edit, 'Save changes').disabled, true);
   await setValue(name, 'Draft', 'input');
   await setValue(input(edit, 'switchboard-token'), 'secret', 'input');
   f.host.draft.discard();
@@ -685,13 +689,14 @@ test('Controls have accessible names and selected unavailable agents remain visi
   assert.equal(selectOptionWithText(select, 'Sleepy · bot default').disabled, true);
   await submit(form(f.root, 'Edit Primary Council'));
   assert.equal(writes(f.calls).length, 0, 'unchanged assignment must not submit');
-  // Simulate an attempted disabled option: validation blocks the autosave.
+  // Simulate an attempted disabled option: validation blocks the save.
   await setValue(select, '__bot_default__');
   assert.equal(await f.host.draft.save(), false);
   assert.equal(writes(f.calls).length, 0);
   assert.match(need(byAttr(f.root, 'p', 'role', 'alert'), 'unavailable default warning').textContent, /enabled goblin/);
   select = named(f.root, 'select', 'Who answers in Primary Council');
   await setValue(select, 'hatchet');
+  await submit(form(f.primary, 'Edit Primary Council'));
   assert.equal(body(writes(f.calls).at(-1)).agentId, 'hatchet');
   if (byAttr(f.primary, 'form', 'aria-label', 'Edit Primary Council')) await click(button(form(f.primary, 'Edit Primary Council'), 'Cancel'));
   await openBot(f); select = named(form(f.root, 'Edit bot'), 'select', 'Who answers new chats');
@@ -867,6 +872,7 @@ test('A blank inherited chat with no default can be assigned explicitly', async 
   await submit(form(f.root, 'Edit Primary Council'));
   assert.equal(writes(f.calls).length, 0);
   await setValue(select, 'hatchet');
+  await submit(form(f.primary, 'Edit Primary Council'));
   assert.deepEqual(body(writes(f.calls).at(-1)), { agentId: 'hatchet', enabled: true });
 });
 
@@ -1018,8 +1024,9 @@ test('Removing the original bot orphans its chat draft even when another bot has
   await changeChat(f.root, 'Primary Council');
   const edit = form(f.root, 'Edit Primary Council');
   await setValue(named(edit, 'select', 'Who answers in Primary Council'), 'smatchet');
+  await submit(form(f.primary, 'Edit Primary Council'));
   assert.equal(f.host.draft.dirty, true);
-  assert.equal(writes(f.calls).length, 1, 'only the original auto-save was attempted');
+  assert.equal(writes(f.calls).length, 1, 'only the original save was attempted');
   f.state().connections = f.state().connections.filter(state => state.id !== 'default');
   await click(button(f.root, 'Refresh'));
   assert.match(f.primary.textContent, /This item was removed/);
@@ -1046,6 +1053,7 @@ test('Removing the original mapping shows an orphan message rather than silently
   await changeChat(f.root, 'Primary Council');
   const edit = form(f.root, 'Edit Primary Council');
   await setValue(named(edit, 'select', 'Who answers in Primary Council'), 'smatchet');
+  await submit(form(f.primary, 'Edit Primary Council'));
   assert.equal(f.host.draft.dirty, true);
   assert.equal(writes(f.calls).length, 1);
   f.state().connections[0].mappings = [];
@@ -1155,6 +1163,7 @@ test('Discord inheritedAgent false overrides the legacy inherited flag for expli
   assert.equal(writes(f.calls).length, 0, 'unchanged chat must not submit');
   select = named(f.root, 'select', 'Who answers in Alerts Council');
   await setValue(select, selectOptionWithText(select, 'bot default').value);
+  await submit(form(f.primary, 'Edit Alerts Council'));
   assert.equal(writes(f.calls)[0].path, '/connections/alerts/mappings/map-alerts');
   assert.deepEqual(body(writes(f.calls)[0]), { agentId: null, enabled: true }, 'choosing the default is an explicit assignment change');
 });
@@ -1249,7 +1258,7 @@ test('In-flight save publishes busy immediately, blocks duplicate submissions an
   assert.equal(f.host.draft.busy, false); assert.equal(f.host.draft.dirty, false);
   edit = form(f.primary, 'Edit bot');
   assert.equal(input(edit, 'switchboard-name').value, 'Changed');
-  assert.equal(button(edit, 'Save bot').disabled, true);
+  assert.equal(button(edit, 'Save changes').disabled, true);
   assert.equal(await f.host.draft.save(), true);
   assert.equal(writes(f.calls).length, 1, 'a clean repeated save is a no-op');
 });
@@ -1333,11 +1342,11 @@ for (const kind of ['bot', 'chat']) {
     let select = named(form(f.primary, kind === 'chat' ? 'Edit Primary Council' : 'Edit bot'), 'select', name);
     await setValue(select, 'smatchet');
     assert.equal(f.host.draft.dirty, true, `${kind} select must still update the live draft`);
-    assert.equal(writes(f.calls).length, kind === 'chat' ? 1 : 0);
+    assert.equal(writes(f.calls).length, 0);
     select = named(f.primary, 'select', name);
     await setValue(select, kind === 'chat' ? 'hatchet' : '');
     assert.equal(f.host.draft.dirty, false, 'reverting clears dirty after polling');
-    assert.equal(writes(f.calls).length, kind === 'chat' ? 1 : 0, 'reverting a failed change to its accepted value needs no write');
+    assert.equal(writes(f.calls).length, 0, 'reverting a draft to its accepted value needs no write');
   });
 }
 
@@ -1405,6 +1414,7 @@ test('Change chat after guard Save resolves the latest mapping and bot default',
   assert.match(selectOptionWithText(select, 'bot default').textContent, /Hatchet/, 'the returned default replaces the just-submitted default');
   assert.equal(f.host.draft.dirty, false);
   await setValue(select, '__bot_default__');
+  await submit(form(f.primary, 'Edit Primary Council'));
   assert.equal(writes(f.calls)[1].path, '/connections/default/mappings/map-default');
   assert.deepEqual(body(writes(f.calls)[1]), { agentId: null, enabled: true });
 });
@@ -1435,6 +1445,7 @@ test('Change chat after clearing the bot default uses the null-default saved agg
   assert.equal(select.children.some(option => /bot default/.test(option.textContent)), false);
   assert.equal(f.host.draft.dirty, false);
   await setValue(select, 'smatchet');
+  await submit(form(f.primary, 'Edit Primary Council'));
   assert.equal(writes(f.calls)[1].path, '/connections/default/mappings/map-default');
   assert.deepEqual(body(writes(f.calls)[1]), { agentId: 'smatchet', enabled: true });
 });
@@ -1641,8 +1652,9 @@ test('Late submit from a detached bot form cannot save the current chat editor',
   assert.equal(descendants(f.primary).includes(oldForm), false);
   const current = form(f.primary, 'Edit Primary Council');
   await setValue(named(current, 'select', 'Who answers in Primary Council'), 'smatchet');
+  await submit(form(f.primary, 'Edit Primary Council'));
   assert.equal(f.host.draft.dirty, true);
-  assert.equal(writes(f.calls).length, 1, 'the automatic attempt failed');
+  assert.equal(writes(f.calls).length, 1, 'the explicit attempt failed');
   const failedForm = form(f.primary, 'Edit Primary Council');
   await submit(oldForm);
   assert.equal(writes(f.calls).length, 1, 'a stale bot submit must not retry the chat');
@@ -1674,7 +1686,7 @@ test('Late submit from a detached chat form cannot save a different bot editor',
   assert.deepEqual(body(writes(f.calls)[0]), { name: 'Alerts pending', enabled: true });
 });
 
-test('Chat responder autosaves immediately, publishes busy, suppresses duplicates and retains every chat', async t => {
+test('Chat responder waits for explicit save, publishes busy, suppresses duplicates and retains every chat', async t => {
   const initial = config();
   Object.assign(initial.connections[0], { agentId: 'hatchet' });
   Object.assign(initial.connections[0].mappings[0], { inheritedAgent: true, enabled: false });
@@ -1685,8 +1697,8 @@ test('Chat responder autosaves immediately, publishes busy, suppresses duplicate
   let edit = form(f.primary, 'Edit Primary Council');
   const select = named(edit, 'select', 'Who answers in Primary Council');
   assert.equal(select.value, '__bot_default__');
-  assert.equal(byText(edit, 'button', 'Save chat'), undefined);
-  assert.equal(byText(edit, 'button', 'Retry saving'), undefined);
+  assert.equal(button(edit, 'Save changes').disabled, true);
+  assert.equal(button(edit, 'Discard').disabled, true);
   const cleanScope = f.host.draft;
   await setValue(select, '__bot_default__');
   assert.equal(await cleanScope.save(), true);
@@ -1695,7 +1707,10 @@ test('Chat responder autosaves immediately, publishes busy, suppresses duplicate
   select.focus();
   select.value = 'smatchet';
   select.dispatchEvent({ type: 'change' });
-  assert.equal(writes(f.calls).length, 1, 'the change event starts PUT synchronously');
+  assert.equal(writes(f.calls).length, 0);
+  assert.equal(button(edit, 'Save changes').disabled, false);
+  edit.dispatchEvent({ type: 'submit', preventDefault() {} });
+  assert.equal(writes(f.calls).length, 1);
   assert.equal(writes(f.calls)[0].init.method, 'PUT');
   assert.equal(writes(f.calls)[0].path, '/connections/default/mappings/map-default');
   assert.deepEqual(body(writes(f.calls)[0]), { agentId: 'smatchet', enabled: false });
@@ -1705,6 +1720,8 @@ test('Chat responder autosaves immediately, publishes busy, suppresses duplicate
   const busySelect = named(edit, 'select', 'Who answers in Primary Council');
   assert.equal(busySelect.disabled, true);
   assert.equal(button(edit, 'Cancel').disabled, true);
+  assert.equal(button(edit, 'Discard').disabled, true);
+  assert.equal(button(edit, 'Saving…').disabled, true);
   assert.equal(named(f.root, 'button', 'Manage Alerts').disabled, true);
   assert.match(need(byAttr(edit, 'p', 'role', 'status'), 'saving status').textContent, /Saving/);
   assert.doesNotMatch(edit.textContent, /saved\./i, 'no success is shown before the response');
@@ -1727,8 +1744,8 @@ test('Chat responder autosaves immediately, publishes busy, suppresses duplicate
   assert.equal(named(edit, 'select', 'Who answers in Primary Council').disabled, false);
   assert.equal(f.host.draft.dirty, false); assert.equal(f.host.draft.busy, false);
   assert.match(edit.textContent, /Primary Council saved\./);
-  assert.equal(byText(edit, 'button', 'Save chat'), undefined);
-  assert.equal(byText(edit, 'button', 'Retry saving'), undefined);
+  assert.equal(button(edit, 'Save changes').disabled, true);
+  assert.equal(button(edit, 'Discard').disabled, true);
   assert.equal(await f.host.draft.save(), true);
   assert.equal(writes(f.calls).length, 1);
   await click(button(edit, 'Cancel'));
@@ -1738,7 +1755,7 @@ test('Chat responder autosaves immediately, publishes busy, suppresses duplicate
   assert.match(row(f.primary, 'Other room').textContent, /Hatchet answers/);
 });
 
-test('Failed chat autosave shows actionable error, preserves Retry across refresh, and retries only that choice', async t => {
+test('Failed chat save shows actionable error, preserves the draft across refresh, and retries only that choice', async t => {
   let attempts = 0; const pending = deferred();
   const f = setup(t, { section: 'chat-mappings', onRequest: ({ call, state }) => {
     if (call.path === '/connections/default/mappings/map-default' && call.init.method === 'PUT') {
@@ -1749,13 +1766,14 @@ test('Failed chat autosave shows actionable error, preserves Retry across refres
   } });
   await settle(); await chooseBot(f, 'Primary'); await changeChat(f.root, 'Primary Council');
   await setValue(named(f.primary, 'select', 'Who answers in Primary Council'), 'smatchet');
+  await submit(form(f.primary, 'Edit Primary Council'));
   let edit = form(f.primary, 'Edit Primary Council');
   assert.equal(writes(f.calls).length, 1);
   assert.match(need(byAttr(edit, 'p', 'role', 'alert'), 'request failure').textContent, /Could not save chat.*disabled/);
   assert.equal(named(edit, 'select', 'Who answers in Primary Council').value, 'smatchet');
   assert.equal(f.host.draft.dirty, true); assert.equal(f.host.draft.busy, false);
   assert.equal(byText(edit, 'button', 'Save chat'), undefined);
-  assert.ok(button(edit, 'Retry saving'));
+  assert.ok(button(edit, 'Save changes'));
   await click(button(f.root, 'Refresh'));
   edit = form(f.primary, 'Edit Primary Council');
   assert.match(need(byAttr(edit, 'p', 'role', 'alert'), 'failure after refresh').textContent, /disabled/);
@@ -1764,8 +1782,8 @@ test('Failed chat autosave shows actionable error, preserves Retry across refres
   assert.equal(writes(f.calls).length, 1, 'refresh does not retry the failed save');
   assert.equal(named(edit, 'select', 'Who answers in Primary Council').value, 'smatchet');
 
-  const retry = button(edit, 'Retry saving');
-  retry.dispatchEvent({ type: 'click' });
+  const retry = edit;
+  retry.dispatchEvent({ type: 'submit', preventDefault() {} });
   assert.equal(writes(f.calls).length, 2);
   assert.deepEqual(writes(f.calls).map(body), [{ agentId: 'smatchet', enabled: true }, { agentId: 'smatchet', enabled: true }]);
   assert.equal(f.host.draft.busy, true); assert.equal(f.host.draft.dirty, true);
@@ -1773,7 +1791,7 @@ test('Failed chat autosave shows actionable error, preserves Retry across refres
   assert.match(need(byAttr(edit, 'p', 'role', 'status'), 'retry saving status').textContent, /Saving/);
   assert.equal(named(edit, 'select', 'Who answers in Primary Council').disabled, true);
   assert.equal(byText(edit, 'button', 'Retry saving'), undefined);
-  retry.dispatchEvent({ type: 'click' });
+  retry.dispatchEvent({ type: 'submit', preventDefault() {} });
   assert.equal(await f.host.draft.save(), false);
   assert.equal(writes(f.calls).length, 2);
   const accepted = clone(f.state()); accepted.connections[0].mappings[0].agentId = 'smatchet';
@@ -1786,7 +1804,7 @@ test('Failed chat autosave shows actionable error, preserves Retry across refres
   assert.equal(byText(edit, 'button', 'Retry saving'), undefined);
 });
 
-test('Failed chat autosave uses host guard Stay and failed or successful Save before Cancel', async t => {
+test('Failed chat save uses host guard Stay and failed or successful Save before Cancel', async t => {
   let attempts = 0;
   const f = setup(t, { section: 'chat-mappings', onRequest: ({ call, state }) => {
     if (call.path === '/connections/default/mappings/map-default' && call.init.method === 'PUT') {
@@ -1797,6 +1815,7 @@ test('Failed chat autosave uses host guard Stay and failed or successful Save be
   } });
   await settle(); await chooseBot(f, 'Primary'); await changeChat(f.root, 'Primary Council');
   await setValue(named(f.primary, 'select', 'Who answers in Primary Council'), 'smatchet');
+  await submit(form(f.primary, 'Edit Primary Council'));
   assert.equal(f.host.draft.dirty, true); assert.equal(writes(f.calls).length, 1);
   f.host.decisions.push('stay'); await click(button(form(f.primary, 'Edit Primary Council'), 'Cancel'));
   assert.deepEqual(f.host.navigations.at(-1), { dirty: true, busy: false });
@@ -1814,13 +1833,14 @@ test('Failed chat autosave uses host guard Stay and failed or successful Save be
   assert.match(row(f.primary, 'Primary Council').textContent, /Smatchet answers/);
 });
 
-test('Failed chat autosave uses Discard without retry when returning to bot', async t => {
+test('Failed chat save uses Discard without retry when returning to bot', async t => {
   const f = setup(t, { section: 'chat-mappings', onRequest: ({ call, state }) => {
     if (call.path === '/connections/default/mappings/map-default' && call.init.method === 'PUT') throw Error('offline');
     return state;
   } });
   await settle(); await chooseBot(f, 'Primary'); await changeChat(f.root, 'Primary Council');
   await setValue(named(f.primary, 'select', 'Who answers in Primary Council'), 'smatchet');
+  await submit(form(f.primary, 'Edit Primary Council'));
   f.host.decisions.push('discard'); await click(button(form(f.primary, 'Edit Primary Council'), 'Cancel'));
   assert.deepEqual(f.host.navigations.at(-1), { dirty: true, busy: false });
   assert.equal(writes(f.calls).length, 1);
@@ -1831,11 +1851,12 @@ test('Failed chat autosave uses Discard without retry when returning to bot', as
   assert.equal(f.host.draft.dirty, false);
 });
 
-test('Unmount during chat autosave aborts the write and ignores a late completion', async t => {
+test('Unmount during chat save aborts the write and ignores a late completion', async t => {
   const pending = deferred();
   const f = setup(t, { section: 'chat-mappings', overflow: true, onRequest: ({ call, state }) => call.init.method === 'PUT' ? pending.promise : state });
   await settle(); await chooseBot(f, 'Primary'); await changeChat(f.root, 'Primary Council');
   await setValue(named(f.primary, 'select', 'Who answers in Primary Council'), 'smatchet');
+  await submit(form(f.primary, 'Edit Primary Council'));
   assert.equal(f.host.draft.busy, true);
   const signal = writes(f.calls)[0].init.signal;
   f.unmount(); assert.equal(signal.aborted, true); assert.equal(f.host.draft, null);
@@ -1858,10 +1879,12 @@ test('Chat default and explicit selection of the same effective goblin remain di
   let select = named(f.primary, 'select', 'Who answers in Primary Council');
   assert.equal(select.value, '__bot_default__');
   await setValue(select, 'hatchet');
+  await submit(form(f.primary, 'Edit Primary Council'));
   assert.deepEqual(body(writes(f.calls)[0]), { agentId: 'hatchet', enabled: true }, 'same effective agent can still be a new explicit override');
   select = named(f.primary, 'select', 'Who answers in Primary Council');
   assert.equal(select.value, 'hatchet');
   await setValue(select, '__bot_default__');
+  await submit(form(f.primary, 'Edit Primary Council'));
   assert.deepEqual(body(writes(f.calls)[1]), { agentId: null, enabled: true }, 'restoring inherited mode writes null explicitly');
   assert.equal(named(f.primary, 'select', 'Who answers in Primary Council').value, '__bot_default__');
   assert.equal(f.host.draft.dirty, false);
@@ -1878,13 +1901,14 @@ test('A chat save failure and a subsequent refresh failure are both visible and 
   } });
   await settle(); await chooseBot(f, 'Primary'); await changeChat(f.root, 'Primary Council');
   await setValue(named(f.primary, 'select', 'Who answers in Primary Council'), 'smatchet');
+  await submit(form(f.primary, 'Edit Primary Council'));
   await click(button(f.root, 'Refresh'));
   const edit = form(f.primary, 'Edit Primary Council');
   const errors = byTag(edit, 'p').filter(node => node.getAttribute('role') === 'alert').map(node => node.textContent);
   assert.equal(errors.length, 2);
   assert.match(errors[0], /Could not save chat.*disabled/);
   assert.match(errors[1], /Could not refresh bots.*refresh offline/);
-  assert.ok(button(edit, 'Retry saving'));
+  assert.ok(button(edit, 'Save changes'));
   assert.equal(f.host.draft.dirty, true);
   assert.equal(named(edit, 'select', 'Who answers in Primary Council').value, 'smatchet');
   assert.equal(writes(f.calls).length, 1);
@@ -1897,7 +1921,8 @@ test('Cancel remains guarded after a failed chat edit is abandoned by selecting 
   } });
   await settle(); await chooseBot(f, 'Primary'); await changeChat(f.root, 'Primary Council');
   await setValue(named(f.primary, 'select', 'Who answers in Primary Council'), 'smatchet');
-  assert.ok(button(form(f.primary, 'Edit Primary Council'), 'Retry saving'));
+  await submit(form(f.primary, 'Edit Primary Council'));
+  assert.ok(button(form(f.primary, 'Edit Primary Council'), 'Save changes'));
   await setValue(named(f.primary, 'select', 'Who answers in Primary Council'), 'hatchet');
   const edit = form(f.primary, 'Edit Primary Council');
   assert.equal(f.host.draft.dirty, false);
@@ -1983,7 +2008,7 @@ for (const overflow of [false, true]) {
   });
 }
 
-test('Bot and chat footers use shared wrapping actions, including autosave retry', async t => {
+test('Bot and chat footers use shared wrapping actions, including save retry', async t => {
   const f = setup(t, { onRequest: ({ call, state }) => {
     if (call.init.method === 'PUT') throw Error('offline');
     return state;
@@ -1998,13 +2023,15 @@ test('Bot and chat footers use shared wrapping actions, including autosave retry
     for (const control of byTag(actions[0], 'button')) assert.equal(control.getAttribute('style'), null);
   };
   await settle(); await click(button(f.root, 'Add bot'));
-  checkFooter(form(f.primary, 'Add bot'), ['Cancel', 'Connect bot']);
+  checkFooter(form(f.primary, 'Add bot'), ['Cancel', 'Discard', 'Save changes']);
   await chooseBot(f, 'Primary');
-  checkFooter(form(f.primary, 'Edit bot'), ['Cancel', 'Save bot']);
+  checkFooter(form(f.primary, 'Edit bot'), ['Cancel', 'Discard', 'Save changes']);
   await f.goSection('chat-mappings'); await chooseBot(f, 'Primary'); await changeChat(f.root, 'Primary Council');
-  checkFooter(form(f.primary, 'Edit Primary Council'), ['Cancel']);
+  checkFooter(form(f.primary, 'Edit Primary Council'), ['Cancel', 'Discard', 'Save changes']);
   await setValue(named(f.primary, 'select', 'Who answers in Primary Council'), 'smatchet');
-  checkFooter(form(f.primary, 'Edit Primary Council'), ['Cancel', 'Retry saving']);
+  await submit(form(f.primary, 'Edit Primary Council'));
+  assert.equal(f.host.draft.dirty, true);
+  checkFooter(form(f.primary, 'Edit Primary Council'), ['Cancel', 'Discard', 'Save changes']);
 });
 
 
@@ -2168,3 +2195,22 @@ test('Pending removal never announces success and retry targets the fenced bot',
   assert.match(f.root.textContent, /Removal pending/); assert.doesNotMatch(f.root.textContent, /Alerts removed/);
   await click(button(f.root, 'Retry removal')); assert.deepEqual(writes(f.calls).map(row => row.path), ['/connections/alerts', '/connections/alerts']);
 });
+
+for (const kind of ['bot', 'chat']) {
+  test(`Local Discard restores the ${kind} editor without writing`, async t => {
+    const f = setup(t); await settle(); await openBot(f);
+    if (kind === 'chat') { await f.goSection('chat-mappings'); await changeChat(f.root, 'Primary Council'); }
+    const editor = () => form(f.primary, kind === 'chat' ? 'Edit Primary Council' : 'Edit bot');
+    assert.equal(button(editor(), 'Discard').disabled, true);
+    if (kind === 'chat') await setValue(named(editor(), 'select', 'Who answers in Primary Council'), 'smatchet');
+    else await setValue(input(editor(), 'switchboard-token'), 'new-token', 'input');
+    assert.equal(button(editor(), 'Discard').disabled, false);
+    assert.equal(button(editor(), 'Save changes').disabled, false);
+    await click(button(editor(), 'Discard'));
+    assert.equal(f.host.draft.dirty, false);
+    assert.equal(button(editor(), 'Save changes').disabled, true);
+    if (kind === 'chat') assert.equal(named(editor(), 'select', 'Who answers in Primary Council').value, 'hatchet');
+    else assert.equal(input(editor(), 'switchboard-token').value, '');
+    assert.equal(writes(f.calls).length, 0);
+  });
+}

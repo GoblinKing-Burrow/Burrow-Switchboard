@@ -74,7 +74,7 @@ export function mountSettings({ section, primary, overflow = null, agents = [], 
   if (overflow) overflow.replace(inventory);
   const controller = new AbortController();
   let mounted = true, loading = false, busy = false, confirming = false, aggregate = null, editor = null;
-  let feedback = '', failed = '', stateRevision = 0, editRevision = 0, saveControl = null, dirtyControl = null, currentForm = null;
+  let feedback = '', failed = '', stateRevision = 0, editRevision = 0, saveControl = null, discardControl = null, dirtyControl = null, currentForm = null;
   const pendingAgents = new Map();
   const connection = () => aggregate?.connections.find(item => item.id === selectedConnectionId) || aggregate?.connections[0] || null;
   const pathFor = state => `/connections/${encodeURIComponent(state.id)}`;
@@ -93,7 +93,8 @@ export function mountSettings({ section, primary, overflow = null, agents = [], 
   }
   function publish() {
     if (!mounted) return;
-    if (saveControl) saveControl.disabled = busy || !dirty() || Boolean(editor?.orphaned);
+    if (discardControl) discardControl.disabled = busy || confirming || !dirty();
+    if (saveControl) saveControl.disabled = busy || confirming || !dirty() || Boolean(editor?.orphaned);
     if (dirtyControl) {
       const chatSaving = editor?.kind === 'chat' && editor.saving && busy;
       dirtyControl.textContent = chatSaving ? 'Saving…' : dirty() ? 'Unsaved changes' : '';
@@ -103,7 +104,7 @@ export function mountSettings({ section, primary, overflow = null, agents = [], 
   }
   function update(draft, key, value) { if (busy || !mounted || editor !== draft) return; draft[key] = value; editRevision++; publish(); }
   function discardDraft() {
-    if (!mounted || busy) return;
+    if (!mounted || busy || confirming) return;
     if (editor?.kind === 'new') editor = botDraft();
     else if (editor) {
       const state = aggregate?.connections.find(item => item.id === editor.connectionId);
@@ -223,8 +224,6 @@ export function mountSettings({ section, primary, overflow = null, agents = [], 
     const state = aggregate.connections.find(item => item.id === draft.connectionId);
     if (draft.kind === 'chat') {
       const item = state?.mappings.find(item => item.id === draft.id);
-      // Validate the chat draft itself: a change starts saving without relying on
-      // a form that an asynchronous rerender may already have replaced.
       if (!item || (draft.agentId === DEFAULT_AGENT ? !enabledAgent(state.agentId) : !enabledAgent(draft.agentId))) { draft.saveError = failed = 'Choose an enabled goblin.'; render(); return false; }
       draft.saveError = ''; draft.saving = true;
       try {
@@ -277,6 +276,11 @@ export function mountSettings({ section, primary, overflow = null, agents = [], 
     return ids.length ? `${ids.map(responderName).join(', ')} · set per chat` : 'Choose who answers';
   }
   function stateNode(state) { const value = status(state); return el('span', { className: `settings-status ${value.tone}`, text: value.text }); }
+  function editorActions(draft, cancel) {
+    discardControl = button('Discard', () => { if (editor === draft) discardDraft(); });
+    saveControl = el('button', { type: 'submit', className: 'primary', text: busy ? 'Saving…' : 'Save changes' });
+    return el('div', { className: 'setting-actions memory-connection-actions' }, button('Cancel', cancel), discardControl, saveControl);
+  }
   function renderBotForm(state) {
     const draft = editor, isNew = draft.kind === 'new';
     const provider = el('select', { 'aria-label': 'Messaging app' }, el('option', { value: 'telegram', text: 'Telegram' }), el('option', { value: 'discord', text: 'Discord' }));
@@ -294,14 +298,13 @@ export function mountSettings({ section, primary, overflow = null, agents = [], 
     } else tokenHelp.textContent = 'Leave blank to keep the saved token. Use Add bot for a different bot.';
     const credentials = isNew || !state.tokenConfigured ? el('div', {}, field('Bot token', token), tokenHelp) : el('details', { className: 'settings-disclosure' }, el('summary', { text: 'Replace bot token' }), field('Replace token (optional)', token), tokenHelp);
     if (draft.token) credentials.open = true;
-    saveControl = el('button', { type: 'submit', className: 'primary', text: busy ? 'Saving…' : isNew ? 'Connect bot' : 'Save bot' });
     dirtyControl = el('p', { className: 'settings-status', role: 'status' });
     currentForm = el('form', { className: 'settings-form', 'aria-label': isNew ? 'Add bot' : 'Edit bot' },
       ...(isNew ? [field('Messaging app', provider)] : [el('p', { className: 'settings-description', text: `${transportName(state.transportType)}${state.bot.username ? ` · @${String(state.bot.username).replace(/^@/, '')}` : ''} · ${status(state).text} · ${state.transport.health || 'unknown'}` })]),
       el('div', { className: 'field-pair settings-field-pair' }, field('Bot name', name), field('Who answers new chats', assigned)),
       el('label', { className: 'settings-checkbox-row' }, enabled, document.createTextNode('Receive messages')),
       credentials, dirtyControl, ...(feedbackNode() ? [feedbackNode()] : []),
-      el('div', { className: 'setting-actions memory-connection-actions' }, button('Cancel', cancelEdit), saveControl));
+      editorActions(draft, cancelEdit));
     currentForm.addEventListener('submit', event => { event.preventDefault(); if (editor === draft) void saveEditor(); });
     return currentForm;
   }
@@ -333,16 +336,16 @@ export function mountSettings({ section, primary, overflow = null, agents = [], 
     const draft = editor;
     const select = agentSelect(draft.agentId, state.agentId ? [{ id: DEFAULT_AGENT, name: `${agentName(state.agentId)} · bot default`, disabled: !enabledAgent(state.agentId) }] : [], value => {
       if (!mounted || busy || confirming || editor !== draft || draft.agentId === value) return;
+      const clearNotice = draft.saveError || failed || feedback;
       draft.saveError = ''; failed = ''; feedback = '';
       update(draft, 'agentId', value);
-      if (dirty()) void saveEditor(); else render();
+      if (clearNotice) { render(); focus('chat-responder', { preventScroll: true }); }
     }, { 'aria-label': `Who answers in ${label(item)}`, 'data-focus': 'chat-responder', required: 'required' });
     dirtyControl = el('p', { className: 'settings-status', role: 'status' });
     const notice = draft.saveError ? el('p', { className: 'settings-request-error', role: 'alert', text: draft.saveError }) : feedbackNode();
     const refreshError = draft.saveError && failed && failed !== draft.saveError ? feedbackNode() : null;
-    const retry = draft.saveError && dirty() ? button('Retry saving', () => { if (editor === draft) void saveEditor(); }) : null;
-    currentForm = el('form', { className: 'settings-form', 'aria-label': `Edit ${label(item)}` }, field('Who answers', select), dirtyControl, ...(notice ? [notice] : []), ...(refreshError ? [refreshError] : []), el('div', { className: 'setting-actions memory-connection-actions' }, button('Cancel', () => transition(() => { editor = null; })), ...(retry ? [retry] : [])));
-    currentForm.addEventListener('submit', event => event.preventDefault());
+    currentForm = el('form', { className: 'settings-form', 'aria-label': `Edit ${label(item)}` }, field('Who answers', select), dirtyControl, ...(notice ? [notice] : []), ...(refreshError ? [refreshError] : []), editorActions(draft, () => transition(() => { editor = null; })));
+    currentForm.addEventListener('submit', event => { event.preventDefault(); if (editor === draft) void saveEditor(); });
     return [el('h2', { tabindex: '-1', 'data-focus': 'editor-heading', text: label(item) }), el('p', { className: 'settings-description', text: `${state.name} · ${roomType(item, state)}` }), currentForm,
       el('details', { className: 'settings-disclosure' }, el('summary', { text: 'Chat details and removal' }), el('p', { className: 'settings-help', text: `Chat ID: ${item.chatId || item.channelId || 'unknown'}${topic(item)}` }), ...recordDetails({ ...item, chatId: null, channelId: null, topicId: null }), el('div', { className: 'settings-danger-actions' }, button('Remove chat access', () => destructive((state, item) => ({ title: 'Remove chat access?', message: `Remove “${label(item)}” from “${state.name}”? This does not delete the chat or affect other bots. If a parent group or server is allowed, its access still applies. Pause this chat instead to block messages here.`, confirmLabel: 'Remove chat access', tone: 'danger' }), (state, item) => void mutate(`${pathFor(state)}/mappings/${encodeURIComponent(item.id)}`, { method: 'DELETE' }, 'Chat access removed.', { after: () => { editor = null; } }), state.id, item.id), { className: 'danger' })))];
   }
@@ -363,7 +366,7 @@ export function mountSettings({ section, primary, overflow = null, agents = [], 
     const name = server.name || server.guildId;
     const toggle = button(!approved ? 'Allow server' : server.enabled === false ? 'Resume' : 'Pause', () => void mutate(`${pathFor(state)}/servers/${encodeURIComponent(server.guildId)}`, json('PUT', { enabled: !approved || server.enabled === false }), `${name} ${!approved ? 'allowed' : server.enabled === false ? 'resumed' : 'paused'}.`), { 'aria-label': `${!approved ? 'Allow' : server.enabled === false ? 'Resume' : 'Pause'} ${name}` });
     toggle.disabled = busy || ((!approved || server.enabled === false) && !enabledAgent(state.agentId));
-    const row = el('article', { className: 'settings-group', 'aria-label': name }, el('div', { className: 'settings-row' }, el('strong', { text: name }), el('span', { className: 'settings-status', text: !approved ? 'Waiting for approval' : server.enabled === false ? 'Paused' : 'Allowed' })), el('p', { className: 'settings-help', text: state.agentId ? `${agentName(state.agentId)} answers · bot default` : 'Choose who answers new chats and Save bot before allowing this server.' }));
+    const row = el('article', { className: 'settings-group', 'aria-label': name }, el('div', { className: 'settings-row' }, el('strong', { text: name }), el('span', { className: 'settings-status', text: !approved ? 'Waiting for approval' : server.enabled === false ? 'Paused' : 'Allowed' })), el('p', { className: 'settings-help', text: state.agentId ? `${agentName(state.agentId)} answers · bot default` : 'Choose who answers new chats and Save changes before allowing this server.' }));
     const actions = el('div', { className: 'memory-connection-actions' }, toggle);
     if (approved) actions.append(button('Revoke', () => void confirmed({ title: 'Revoke server access?', message: `Revoke “${name}”? This removes inherited access to its channels and threads. Explicit chat exceptions still apply.`, confirmLabel: 'Revoke', tone: 'danger' }, () => void mutate(`${pathFor(state)}/servers/${encodeURIComponent(server.guildId)}`, { method: 'DELETE' }, `${name} access revoked.`)), { 'aria-label': `Revoke ${name}`, className: 'danger' }));
     row.append(actions); return row;
@@ -448,7 +451,7 @@ export function mountSettings({ section, primary, overflow = null, agents = [], 
   }
   function render() {
     if (!mounted) return;
-    saveControl = dirtyControl = currentForm = null;
+    saveControl = discardControl = dirtyControl = currentForm = null;
     if (!aggregate) { panel.replaceChildren(el('h2', { text: settingsSections.find(item => item.id === section).label }), ...(failed ? [feedbackNode(), button('Retry', () => void load())] : [el('p', { className: 'settings-empty', role: 'status', text: 'Loading bots…' })])); publish(); return; }
     const focused = document.activeElement?.getAttribute?.('data-focus');
     const scrollPositions = [

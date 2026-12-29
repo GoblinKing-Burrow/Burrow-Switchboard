@@ -79,7 +79,7 @@ Use an agent with limited capabilities and a harmless prompt such as “Reply wi
 
 ## Pause or remove the token
 
-Select the bot and open **Configuration**, turn off **Receive messages**, and **Save bot** to pause ingestion **and reply reconciliation** while retaining the token and records. To remove the stored token, expand **Remove bot or clear token**, use **Clear saved token**, and confirm. Clearing also disables polling, but does not delete mappings or delivery state. Neither action is a documented cancellation of Core turns already submitted.
+Select the bot and open **Configuration**, turn off **Receive messages**, and **Save changes** to pause ingestion **and reply reconciliation** while retaining the token and records. To remove the stored token, expand **Remove bot or clear token**, use **Clear saved token**, and confirm. Clearing also disables polling, but does not delete mappings or delivery state. Neither action is a documented cancellation of Core turns already submitted.
 
 ## Add more bots
 
