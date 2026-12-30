@@ -58,7 +58,7 @@ function normalize(value = {}) {
 }
 function request(api, controller, path, init = {}) { return api(path, { ...init, signal: controller.signal, headers: { ...(init.body ? { 'content-type': 'application/json' } : {}), ...(init.headers || {}) } }); }
 
-export function mountSettings({ section, primary, overflow = null, agents = [], api, confirm, navigate, setDraft, navigateSection }) {
+export function mountSettings({ sharedActions, section, primary, overflow = null, agents = [], api, confirm, navigate, setDraft, navigateSection }) {
   if (section === 'bots') section = 'configuration';
   if (!settingsSections.some(item => item.id === section)) return;
   const startNew = section === 'configuration' && createOnConfiguration;
@@ -279,7 +279,7 @@ export function mountSettings({ section, primary, overflow = null, agents = [], 
   function editorActions(draft, cancel) {
     discardControl = button('Discard', () => { if (editor === draft) discardDraft(); });
     saveControl = el('button', { type: 'submit', className: 'primary', text: busy ? 'Saving…' : 'Save changes' });
-    return el('div', { className: 'setting-actions memory-connection-actions' }, button('Cancel', cancel), discardControl, saveControl);
+    return el('div', { className: 'setting-actions memory-connection-actions' }, button('Cancel', cancel), ...(sharedActions === true ? [] : [discardControl, saveControl]));
   }
   function renderBotForm(state) {
     const draft = editor, isNew = draft.kind === 'new';
@@ -305,7 +305,7 @@ export function mountSettings({ section, primary, overflow = null, agents = [], 
       el('label', { className: 'settings-checkbox-row' }, enabled, document.createTextNode('Receive messages')),
       credentials, dirtyControl, ...(feedbackNode() ? [feedbackNode()] : []),
       editorActions(draft, cancelEdit));
-    currentForm.addEventListener('submit', event => { event.preventDefault(); if (editor === draft) void saveEditor(); });
+    currentForm.addEventListener('submit', event => { event.preventDefault(); if (sharedActions !== true && editor === draft) void saveEditor(); });
     return currentForm;
   }
   function roomType(item, state) {
@@ -345,7 +345,7 @@ export function mountSettings({ section, primary, overflow = null, agents = [], 
     const notice = draft.saveError ? el('p', { className: 'settings-request-error', role: 'alert', text: draft.saveError }) : feedbackNode();
     const refreshError = draft.saveError && failed && failed !== draft.saveError ? feedbackNode() : null;
     currentForm = el('form', { className: 'settings-form', 'aria-label': `Edit ${label(item)}` }, field('Who answers', select), dirtyControl, ...(notice ? [notice] : []), ...(refreshError ? [refreshError] : []), editorActions(draft, () => transition(() => { editor = null; })));
-    currentForm.addEventListener('submit', event => { event.preventDefault(); if (editor === draft) void saveEditor(); });
+    currentForm.addEventListener('submit', event => { event.preventDefault(); if (sharedActions !== true && editor === draft) void saveEditor(); });
     return [el('h2', { tabindex: '-1', 'data-focus': 'editor-heading', text: label(item) }), el('p', { className: 'settings-description', text: `${state.name} · ${roomType(item, state)}` }), currentForm,
       el('details', { className: 'settings-disclosure' }, el('summary', { text: 'Chat details and removal' }), el('p', { className: 'settings-help', text: `Chat ID: ${item.chatId || item.channelId || 'unknown'}${topic(item)}` }), ...recordDetails({ ...item, chatId: null, channelId: null, topicId: null }), el('div', { className: 'settings-danger-actions' }, button('Remove chat access', () => destructive((state, item) => ({ title: 'Remove chat access?', message: `Remove “${label(item)}” from “${state.name}”? This does not delete the chat or affect other bots. If a parent group or server is allowed, its access still applies. Pause this chat instead to block messages here.`, confirmLabel: 'Remove chat access', tone: 'danger' }), (state, item) => void mutate(`${pathFor(state)}/mappings/${encodeURIComponent(item.id)}`, { method: 'DELETE' }, 'Chat access removed.', { after: () => { editor = null; } }), state.id, item.id), { className: 'danger' })))];
   }
